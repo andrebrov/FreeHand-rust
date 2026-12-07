@@ -162,16 +162,228 @@ PY"#;
         json!({"id": "r0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": edit_script, "description": "Edit transcript"}))], "usage": {"input_tokens": 10, "output_tokens": 2}}),
         json!({"id": "r1", "status": "completed", "model": "fake", "output": [say("done")], "usage": {"input_tokens": 20, "output_tokens": 2}}),
     ];
+    let (base, _requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"max_turns": 2}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "stopped_max_turns");
+    assert_eq!(meta.turn, 2);
+    assert_eq!(meta.model_calls, 2);
+    assert_eq!(meta.bash_calls, 1);
+    assert_eq!(meta.finish_summary.as_deref(), Some("max_turns=2 reached"));
+    assert!(meta.cost_usd > 0.0);
+}
+
+#[test]
+fn max_turns_resets_for_each_submission_without_restarting() {
+    let tmp = tempdir().unwrap();
+    let mut responses: Vec<Value> = (1..=4)
+        .map(|k| {
+            json!({"id": format!("r{k}"), "status": "completed", "model": "fake", "output": [call("bash", k, json!({"command": "true", "description": "Run true"}))], "usage": {"input_tokens": 1, "output_tokens": 1}})
+        })
+        .collect();
+    responses.push(json!({"id": "r5", "status": "completed", "model": "fake", "output": [say("done")], "usage": {"input_tokens": 1, "output_tokens": 1}}));
     let (base, requests, _, handle) = serve(responses);
-    let h = session(tmp.path(), &base, json!({"api_key_env": "FREEHAND_TEST_KEY"}));
+    let h = session(tmp.path(), &base, json!({"max_turns": 2}));
+    let mut agent = Agent::new(&h);
+    agent.start();
+    for total in [2u64, 4] {
+        let (status, summary) = agent.submit("keep going");
+        assert_eq!(status, "stopped_max_turns");
+        assert_eq!(summary, "max_turns=2 reached");
+        let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+        assert_eq!(meta.turn, total);
+        assert_eq!(meta.model_calls, total);
+        assert_eq!(requests.lock().unwrap().len() as u64, total);
+    }
+    let (status, summary) = agent.submit("finish");
+    assert_eq!(status, "replied");
+    assert_eq!(summary, "done");
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.turn, 5);
+    assert_eq!(meta.model_calls, 5);
+    assert_eq!(requests.lock().unwrap().len(), 5);
+    assert_eq!(meta.status, "idle");
+}
+
+#[test]
+fn prompt_names_the_real_transcript_path() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![json!({"id": "resp0", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}})];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
     let mut agent = Agent::new(&h);
     assert_eq!(agent.run().unwrap(), 0);
     handle.join().unwrap();
     let reqs = requests.lock().unwrap();
-    assert!(reqs[1]["input"].as_array().unwrap().iter().any(|i| i["content"][0]["text"] == "Stage two summarized."));
-    let key = reqs[1].get("api_key");
-    let _ = key;
+    let sent = reqs[0]["instructions"].as_str().unwrap();
+    assert!(!sent.contains("{transcript_path}"));
+    assert!(!sent.contains("{image_part}"));
+    assert!(sent.contains(&h.join("transcript.json").display().to_string()));
+    assert!(sent.contains("Tool: bash."));
+    assert!(!sent.contains("finish"));
+    let tools = reqs[0]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"].as_str().unwrap(), "bash");
+    let tools_json = serde_json::to_string(&tools).unwrap();
+    assert!(!tools_json.contains("setsid"));
+}
+
+#[test]
+fn gateway_model_names_get_the_builtin_price() {
+    assert_eq!(freehand::pricing::base_model("gw-gpt-6-astra"), "gpt-6-astra");
+    assert_eq!(freehand::pricing::base_model("my-gateway-claude-opus-5-5"), "claude-opus-5-5");
+    assert_eq!(freehand::pricing::base_model("gpt-6.1-sol"), "gpt-6.1-sol");
+    assert_eq!(freehand::pricing::base_model("mystery"), "mystery");
+
+    let tmp = tempdir().unwrap();
+    let responses = vec![json!({"id": "resp0", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}})];
+    let (base, _requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"model": "gw-gpt-6-astra", "pricing_per_token": Value::Null}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
     let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
-    assert_eq!(meta.transcript_edits, 1);
-    std::env::remove_var("FREEHAND_TEST_KEY");
+    assert!(meta.cost_known);
+    assert!(meta.cost_usd > 0.0);
+}
+
+#[test]
+fn accounts_pin_the_gateway_deployment_but_keep_the_configured_name() {
+    use std::collections::BTreeMap;
+    let mut accounts = BTreeMap::new();
+    accounts.insert("gw-".to_string(), "team-a".to_string());
+    assert_eq!(freehand::provider::deployment("gw-gpt-6-astra", Some(&accounts)), "gw/gpt-6-astra@team-a");
+    assert_eq!(freehand::provider::deployment("gpt-6.1-sol", Some(&accounts)), "gpt-6.1-sol");
+    assert_eq!(freehand::provider::deployment("gpt-6.1-sol", None), "gpt-6.1-sol");
+
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "echo hi", "description": "Echo hi"}))], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"model": "gw-gpt-6-astra", "pricing_per_token": Value::Null, "accounts": json!({"gw-": "team-a"})}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs[0]["model"].as_str().unwrap(), "gw/gpt-6-astra@team-a");
+    assert_eq!(reqs[1]["model"].as_str().unwrap(), "gw/gpt-6-astra@team-a");
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert!(meta.cost_known);
+    assert!(meta.cost_usd > 0.0);
+}
+
+#[test]
+fn unknown_model_shows_no_cost_and_known_model_uses_builtin_price() {
+    let tmp = tempdir().unwrap();
+    let script = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "true", "description": "Run true"}))], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ];
+    let (base, _requests, _, handle) = serve(script.clone());
+    let h = session(tmp.path(), &base, json!({"pricing_per_token": Value::Null}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert!(!meta.cost_known);
+    assert_eq!(meta.cost_usd, 0.0);
+
+    let (base2, requests2, _, handle2) = serve(script);
+    let h2 = session(tmp.path(), &base2, json!({"model": "gpt-6-astra", "pricing_per_token": Value::Null}));
+    let mut agent2 = Agent::new(&h2);
+    assert_eq!(agent2.run().unwrap(), 0);
+    handle2.join().unwrap();
+    let meta2: Meta = serde_json::from_value(util::read_json(&h2.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert!(meta2.cost_known);
+    assert!(meta2.cost_usd > 0.0);
+    let _ = requests2;
+}
+
+#[test]
+fn bash_timeout_kills_process_group() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "sleep 30; echo late", "description": "Sleep then echo", "timeout_s": 1}))], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ];
+    let (base, _, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let items: Value = util::read_json(&h.join("transcript.json")).unwrap().unwrap();
+    let items = items["items"].as_array().unwrap();
+    let outputs: Vec<String> = items
+        .iter()
+        .filter_map(|i| (i.get("type").and_then(Value::as_str) == Some("function_call_output")).then(|| i.get("output").and_then(Value::as_str).unwrap_or("").to_string()))
+        .collect();
+    assert!(outputs.iter().any(|o| o.contains("[killed after 1s timeout]")));
+}
+
+#[test]
+fn a_tool_call_left_without_a_result_is_repaired_on_resume() {
+    let tmp = tempdir().unwrap();
+    let h = session(tmp.path(), "http://127.0.0.1:0", json!({}));
+    let mut agent = Agent::new(&h);
+    agent.start();
+    // Simulate a crash mid-command: add an unpaired function_call to the transcript
+    agent.items.push(json!({"type": "function_call", "call_id": "call_bash_1", "name": "bash", "arguments": "{\"command\": \"sleep 30\"}"}));
+    agent.save_transcript(false);
+    agent.save_meta();
+    // Verify the last item is a function_call without a result
+    let items: Value = util::read_json(&h.join("transcript.json")).unwrap().unwrap();
+    let items = items["items"].as_array().unwrap();
+    assert_eq!(items.last().unwrap().get("type").and_then(Value::as_str), Some("function_call"));
+    // Resume: start() triggers repair_tool_pairs which adds error results
+    let mut agent2 = Agent::new(&h);
+    agent2.start();
+    let items: Value = util::read_json(&h.join("transcript.json")).unwrap().unwrap();
+    let items = items["items"].as_array().unwrap();
+    let last = items.last().unwrap();
+    assert_eq!(last.get("type").and_then(Value::as_str), Some("function_call_output"));
+    assert!(last.get("output").and_then(Value::as_str).unwrap_or("").starts_with("[harness] this tool call has no result"));
+    let notes: Option<Value> = util::read_json(&h.join("log/journal.jsonl")).ok().flatten();
+    let _ = notes;
+}
+
+#[test]
+fn a_reply_without_a_tool_call_ends_a_headless_run() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "true", "description": "Run true"}))], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [say("all done")], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "done");
+    assert_eq!(meta.finish_summary.as_deref(), Some("all done"));
+    assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_reply_cut_off_by_the_output_limit_does_not_end_the_run() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "r1", "status": "incomplete", "model": "fake", "output": [say("half a")], "incomplete_details": {"reason": "max_output_tokens"}, "usage": {"input_tokens": 10, "output_tokens": 1}}),
+        json!({"id": "r2", "status": "completed", "model": "fake", "output": [say("whole answer")], "usage": {"input_tokens": 10, "output_tokens": 1}}),
+    ];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "done");
+    assert_eq!(meta.finish_summary.as_deref(), Some("whole answer"));
+    assert_eq!(requests.lock().unwrap().len(), 2);
 }

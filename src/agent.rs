@@ -566,6 +566,9 @@ impl Agent {
             self.save_meta();
             self.log(&format!("{} | {} tool calls | {} items", self.status_line().trim_start_matches("[harness] "), calls.len(), self.items.len()));
             if calls.is_empty() && response.get("status").and_then(Value::as_str) != Some("incomplete") {
+                if self.meta.turn - start_turn >= self.max_turns_override.unwrap_or(u64::MAX) {
+                    return ("stopped_max_turns".into(), format!("max_turns={} reached", self.max_turns_override.unwrap_or(0)));
+                }
                 return (if interactive { "replied".into() } else { "done".into() }, reply);
             }
         }
