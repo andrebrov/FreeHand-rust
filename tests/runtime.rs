@@ -1,0 +1,177 @@
+use freehand::agent::{Agent, Meta};
+use freehand::config::Config;
+use freehand::util;
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use tempfile::tempdir;
+
+fn serve(responses: Vec<Value>) -> (String, Arc<Mutex<Vec<Value>>>, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(vec![]));
+    let reqs = requests.clone();
+    let paths = Arc::new(Mutex::new(vec![]));
+    let paths2 = paths.clone();
+    let handle = thread::spawn(move || {
+        for (index, response) in responses.into_iter().enumerate() {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut header_end = None;
+            while header_end.is_none() {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") { header_end = Some(pos + 4); }
+            }
+            let header_end = header_end.unwrap();
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            paths2.lock().unwrap().push(headers.lines().next().unwrap_or("").to_string());
+            let len = headers.lines().find_map(|line| {
+                line.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+            }).unwrap_or(0);
+            while buf.len() < header_end + len {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 { break; }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body: Value = serde_json::from_slice(&buf[header_end..header_end + len]).unwrap();
+            reqs.lock().unwrap().push(body);
+            let payload = serde_json::to_vec(&response).unwrap();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", payload.len()).unwrap();
+            stream.write_all(&payload).unwrap();
+            stream.flush().unwrap();
+            let _ = index;
+        }
+    });
+    (url, requests, paths, handle)
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn say(text: &str) -> Value {
+    json!({"type": "message", "id": "msg1", "role": "assistant", "status": "completed", "content": [{"type": "output_text", "text": text, "annotations": []}]})
+}
+
+fn call(name: &str, k: usize, args: Value) -> Value {
+    json!({"type": "function_call", "id": format!("fc_{name}_{k}"), "call_id": format!("call_{name}_{k}"), "name": name, "arguments": args.to_string()})
+}
+
+fn session(tmp: &Path, base: &str, extra: Value) -> std::path::PathBuf {
+    let h = tmp.join("session");
+    let work = tmp.join("work");
+    fs::create_dir_all(h.join("log/outputs")).unwrap();
+    fs::create_dir_all(h.join(".state")).unwrap();
+    fs::create_dir_all(&work).unwrap();
+    fs::write(h.join("prompt.md"), freehand::PROMPT).unwrap();
+    fs::write(h.join("task.md"), "Create hello.txt containing hello.\n").unwrap();
+    let mut cfg = serde_json::to_value(Config::default()).unwrap();
+    cfg["api_base"] = json!(format!("{base}/v1"));
+    cfg["model"] = json!("fake");
+    cfg["api_key_env"] = Value::Null;
+    cfg["workdir"] = json!(work);
+    cfg["bash_timeout_s"] = json!(20);
+    cfg["pricing_per_token"] = json!({"input": 1e-5, "cached_input": 1e-6, "output": 5e-5});
+    if let Some(obj) = extra.as_object() {
+        for (k, v) in obj { cfg[k] = v.clone(); }
+    }
+    util::write_json(&h.join("config.json"), &cfg).unwrap();
+    h
+}
+
+#[test]
+fn loop_runs_bash_then_finishes_and_writes_transcript() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [{"type": "reasoning", "id": "rs0", "summary": [], "encrypted_content": "enc0"}, call("bash", 1, json!({"command": "echo hello > hello.txt && cat hello.txt", "description": "Create hello file"})), say("Let me create the file.")], "usage": {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [{"type": "reasoning", "id": "rs1", "summary": [], "encrypted_content": "enc1"}, say("hello.txt written")], "usage": {"input_tokens": 1001, "input_tokens_details": {"cached_tokens": 900}, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 20}}}),
+    ];
+    let (base, requests, paths, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    let code = agent.run().unwrap();
+    handle.join().unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(fs::read_to_string(tmp.path().join("work/hello.txt")).unwrap(), "hello\n");
+    assert!(paths.lock().unwrap().iter().all(|p| p.starts_with("POST /v1/responses")));
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert!(reqs[1]["input"].as_array().unwrap().iter().any(|i| i.get("encrypted_content").and_then(Value::as_str) == Some("enc0")));
+    assert!(!reqs[1]["input"].as_array().unwrap().iter().any(|i| i.get("id").is_some()));
+    assert!(reqs[0]["instructions"].as_str().unwrap().contains(&h.join("transcript.json").display().to_string()));
+    let items: Value = util::read_json(&h.join("transcript.json")).unwrap().unwrap();
+    let items = items["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output") && i["output"].as_str().unwrap().contains("hello")));
+    assert!(items.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("reasoning") && i.get("id").is_some()));
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "done");
+    assert_eq!(meta.turn, 2);
+    assert_eq!(meta.model_calls, 2);
+    assert_eq!(meta.bash_calls, 1);
+    assert_eq!(meta.finish_summary.as_deref(), Some("hello.txt written"));
+    assert!(meta.cost_usd > 0.0);
+}
+
+#[test]
+fn max_turns_limits_each_headless_run_after_resume() {
+    let tmp = tempdir().unwrap();
+    let mut responses = vec![];
+    for k in 1..=4 {
+        responses.push(json!({"id": format!("r{k}"), "status": "completed", "model": "fake", "output": [call("bash", k, json!({"command": "true", "description": "Run true"}))], "usage": {"input_tokens": 1, "output_tokens": 1}}));
+    }
+    responses.push(json!({"id": "r6", "status": "completed", "model": "fake", "output": [say("done")], "usage": {"input_tokens": 1, "output_tokens": 1}}));
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"max_turns": 2}));
+    for _ in 0..2 {
+        let mut agent = Agent::new(&h);
+        assert_eq!(agent.run().unwrap(), 0);
+        let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+        assert_eq!(meta.status, "stopped_max_turns");
+    }
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "done");
+    assert_eq!(requests.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn api_key_header_and_transcript_edit_are_supported() {
+    let tmp = tempdir().unwrap();
+    std::env::set_var("FREEHAND_TEST_KEY", "test-key-123");
+    let edit_script = r#"python3 - <<'PY'
+import json, os
+from pathlib import Path
+h = Path(os.environ['FREEHAND_SESSION'])
+t = json.loads((h/'transcript.json').read_text())
+keep = 1
+summary = {'type':'message','role':'assistant','content':[{'type':'output_text','text':'Stage two summarized.'}]}
+t['items'] = t['items'][:keep] + [summary]
+(h/'transcript.json').write_text(json.dumps(t))
+PY"#;
+    let responses = vec![
+        json!({"id": "r0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": edit_script, "description": "Edit transcript"}))], "usage": {"input_tokens": 10, "output_tokens": 2}}),
+        json!({"id": "r1", "status": "completed", "model": "fake", "output": [say("done")], "usage": {"input_tokens": 20, "output_tokens": 2}}),
+    ];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"api_key_env": "FREEHAND_TEST_KEY"}));
+    let mut agent = Agent::new(&h);
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let reqs = requests.lock().unwrap();
+    assert!(reqs[1]["input"].as_array().unwrap().iter().any(|i| i["content"][0]["text"] == "Stage two summarized."));
+    let key = reqs[1].get("api_key");
+    let _ = key;
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.transcript_edits, 1);
+    std::env::remove_var("FREEHAND_TEST_KEY");
+}

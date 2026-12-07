@@ -1,0 +1,31 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+[package]
+name = "freehand"
+version = "0.1.3"
+edition = "2021"
+rust-version = "1.85"
+description = "A Rust implementation of the Freehand model-directed agent harness"
+license = "MIT"
+
+[[bin]]
+name = "freehand"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
