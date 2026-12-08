@@ -1648,6 +1648,179 @@ pub fn session_rows(found: &[serde_json::Value], folders: bool) -> Vec<(String, 
     rows
 }
 
+
+// ---- ui.py Spinner, gutter, shimmer (Renderer's building blocks) ----
+
+/// *text* with a slow band of light running along it, in the accent's own hue:
+/// `(style, char)` fragments, style `fg:<colour>`.
+pub fn shimmer_text(text: &str, now: f64, p: &serde_json::Value, theme: &str) -> Vec<(String, String)> {
+    let colours = shimmer(text.chars().count(), now, p, theme == "dark");
+    colours
+        .into_iter()
+        .zip(text.chars())
+        .map(|(c, ch)| (format!("fg:{}", c), ch.to_string()))
+        .collect()
+}
+
+/// One styled segment of a rendered line, as rich's `Segment` reaches `gutter`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seg {
+    pub text: String,
+    pub style: String,
+    /// Carries a background shading (kept whole, never right-trimmed away).
+    pub shaded: bool,
+    pub control: bool,
+}
+
+impl Seg {
+    pub fn new(text: &str, style: &str) -> Self {
+        Self { text: text.to_string(), style: style.to_string(), shaded: false, control: false }
+    }
+    pub fn shaded(text: &str, style: &str) -> Self {
+        Self { text: text.to_string(), style: style.to_string(), shaded: true, control: false }
+    }
+}
+
+/// Rendered *lines* beside *mark* (before the first line) and *rest* (before
+/// the others; blank, mark-width spaces, by default), without padding: no
+/// trailing spaces, and no blank lines above or below (rich puts them around
+/// lists and tables). The Rust analogue of `gutter`: the caller supplies the
+/// already-rendered lines; styles travel as strings.
+pub fn gutter_lines(
+    rendered: Vec<Vec<Seg>>,
+    mark: &str,
+    mark_style: &str,
+    rest: Option<&str>,
+    rest_style: &str,
+) -> Vec<Vec<(String, String)>> {
+    let rest_owned;
+    let rest = match rest {
+        Some(r) => r,
+        None => {
+            rest_owned = " ".repeat(cwidth(mark));
+            &rest_owned
+        }
+    };
+    let mut rows: Vec<Vec<Seg>> = Vec::new();
+    for line in rendered {
+        let mut segs: Vec<Seg> = line.into_iter().filter(|s| !s.control).collect();
+        while matches!(segs.last(), Some(s) if s.text.trim().is_empty() && !s.shaded) {
+            segs.pop();
+        }
+        if let Some(last) = segs.last_mut() {
+            if !last.shaded {
+                last.text = last.text.trim_end().to_string();
+            }
+        }
+        rows.push(segs);
+    }
+    while matches!(rows.first(), Some(r) if r.is_empty()) {
+        rows.remove(0);
+    }
+    while matches!(rows.last(), Some(r) if r.is_empty()) {
+        rows.pop();
+    }
+    rows.iter()
+        .enumerate()
+        .map(|(i, segs)| {
+            let (prefix, style) = if i == 0 { (mark, mark_style) } else { (rest, rest_style) };
+            let mut out: Vec<(String, String)> = vec![(style.to_string(), prefix.to_string())];
+            out.extend(segs.iter().filter(|s| !s.text.is_empty()).map(|s| (s.style.clone(), s.text.clone())));
+            out
+        })
+        .collect()
+}
+
+pub const FRAMES: &str = crate::tui::SPIN;
+
+pub fn default_spinner_paint(frame: &str, words: &str) -> String {
+    format!("\x1b[35m{}\x1b[0m \x1b[2m{}\x1b[0m", frame, words)
+}
+
+/// The (frame, words) a spinner shows *elapsed* seconds in, at tick *index*.
+pub fn spinner_frame(index: usize, label: &str, elapsed: f64) -> (String, String) {
+    let frames: Vec<char> = FRAMES.chars().collect();
+    let frame = frames[index % frames.len()].to_string();
+    (frame, format!("{}… {}", label, duration(elapsed)))
+}
+
+/// The activity line for headless runs on a terminal (stderr); interactively
+/// the input area shows it instead.
+pub struct Spinner {
+    stream: std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+    paint: std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>,
+    pub enabled: bool,
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    pub label: Option<String>,
+    pub t0: f64,
+}
+
+impl Spinner {
+    pub fn new(
+        stream: std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>,
+        draw: bool,
+        isatty: bool,
+        paint: Option<std::sync::Arc<dyn Fn(&str, &str) -> String + Send + Sync>>,
+    ) -> Self {
+        Self {
+            stream,
+            paint: paint.unwrap_or_else(|| std::sync::Arc::new(default_spinner_paint)),
+            enabled: draw && isatty,
+            stop: None,
+            thread: None,
+            label: None,
+            t0: 0.0,
+        }
+    }
+
+    pub fn start(&mut self, label: &str) {
+        self.stop();
+        self.label = Some(label.to_string());
+        self.t0 = now_secs();
+        if !self.enabled {
+            return;
+        }
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        let stream = self.stream.clone();
+        let label_owned = label.to_string();
+        let t0 = self.t0;
+        let paint_fn = self.paint.clone();
+        self.thread = Some(std::thread::spawn(move || {
+            use std::io::Write as _;
+            let mut i = 0usize;
+            while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_secs_f64(0.12));
+                if flag.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let (frame, words) = spinner_frame(i, &label_owned, now_secs() - t0);
+                let text = format!("\r{}\x1b[K", paint_fn(&frame, &words));
+                if let Ok(mut w) = stream.lock() {
+                    let _ = w.write_all(text.as_bytes());
+                    let _ = w.flush();
+                }
+                i += 1;
+            }
+        }));
+        self.stop = Some(stop);
+    }
+
+    pub fn stop(&mut self) {
+        self.label = None;
+        if let (Some(handle), Some(flag)) = (self.thread.take(), self.stop.take()) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = handle.join();
+            if let Ok(mut w) = self.stream.lock() {
+                use std::io::Write as _;
+                let _ = w.write_all(b"\r\x1b[K");
+                let _ = w.flush();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1970,5 +2143,70 @@ mod tests {
         // google auth: guidance
         let cfg3 = serde_json::json!({"provider": "openai-chat", "auth": "google"});
         assert!(matches!(fetch_models(&cfg3).unwrap_err(), ModelsError::Guidance(_)));
+    }
+
+    #[test]
+    fn test_spinner_frame_and_paint() {
+        let frames: Vec<char> = FRAMES.chars().collect();
+        assert_eq!(frames.len(), 6);
+        let (f0, w0) = spinner_frame(0, "Thinking", 3.0);
+        assert_eq!(f0, frames[0].to_string());
+        assert_eq!(w0, "Thinking… 3s");
+        let (f6, _) = spinner_frame(6, "x", 65.0);
+        assert_eq!(f6, frames[0].to_string());
+        assert_eq!(default_spinner_paint("◜", "wait… 1s"), "\x1b[35m◜\x1b[0m \x1b[2mwait… 1s\x1b[0m");
+    }
+
+    #[test]
+    fn test_spinner_disabled_writes_nothing() {
+        use std::io::Write as _;
+        struct Sink(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write_all(buf)?;
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let stream: std::sync::Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Box::new(Sink(buf.clone()))));
+        let mut spinner = Spinner::new(stream, true, false, None);
+        assert!(!spinner.enabled);
+        spinner.start("Thinking");
+        assert_eq!(spinner.label.as_deref(), Some("Thinking"));
+        spinner.stop();
+        assert_eq!(spinner.label, None);
+        assert!(buf.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_gutter_lines_trim_and_prefix() {
+        let rendered = vec![
+            vec![Seg::new("", "")],
+            vec![Seg::new("hello  ", "text"), Seg { text: "x".into(), style: "ctrl".into(), shaded: false, control: true }],
+            vec![Seg::new("   ", "")],
+            vec![Seg::new("world", "dim")],
+            vec![Seg::new("", "")],
+        ];
+        let out = gutter_lines(rendered, "├─ ", "rule", None, "rule");
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0][0], ("rule".to_string(), "├─ ".to_string()));
+        assert_eq!(out[0][1], ("text".to_string(), "hello".to_string()));
+        // rest defaults to mark-width spaces; the middle blank row is kept
+        assert_eq!(out[1], vec![("rule".to_string(), "   ".to_string())]);
+        assert_eq!(out[2][0], ("rule".to_string(), "   ".to_string()));
+        assert_eq!(out[2][1], ("dim".to_string(), "world".to_string()));
+    }
+
+    #[test]
+    fn test_shimmer_text_fragments() {
+        let p: serde_json::Value = PALETTES.iter().find(|(n, _)| *n == "dark").unwrap().1.clone();
+        let frags = shimmer_text("abc", 0.0, &p, "dark");
+        assert_eq!(frags.len(), 3);
+        assert!(frags.iter().all(|(st, _)| st.starts_with("fg:")));
+        assert_eq!(frags.iter().map(|(_, t)| t.as_str()).collect::<String>(), "abc");
     }
 }
