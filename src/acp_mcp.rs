@@ -301,11 +301,12 @@ impl Remote {
     }
 }
 
-/// `mcp.open_client` for the ACP world: a `_acp_socket` spec goes through the broker,
-/// anything else is a direct client. (Upstream's persistent-daemon branch needs
-/// `mcp.serve_daemon`, not yet ported in `mcp.rs`.)
+/// `mcp.open_client`: a `_acp_socket` spec goes through the broker, a `persistent` stdio spec
+/// on a POSIX host goes through the persistent daemon, anything else is a direct client.
 pub enum OpenClient {
     Remote(Remote),
+    #[cfg(unix)]
+    Persistent(mcp::PersistentClient),
     Direct(mcp::Client),
 }
 
@@ -313,6 +314,14 @@ pub fn open_client(name: &str, spec: &Value, timeout: f64) -> Result<OpenClient>
     if spec.get("_acp_socket").is_some() {
         Ok(OpenClient::Remote(Remote::new(name, spec, timeout)))
     } else {
+        #[cfg(unix)]
+        {
+            let persistent = spec.get("persistent").map(crate::export::py_truthy).unwrap_or(false);
+            let has_url = spec.get("url").map(crate::export::py_truthy).unwrap_or(false);
+            if persistent && !has_url {
+                return Ok(OpenClient::Persistent(mcp::PersistentClient::new(name, spec, Some(timeout))));
+            }
+        }
         Ok(OpenClient::Direct(mcp::Client::new(name, spec, Some(timeout))?))
     }
 }
@@ -321,18 +330,25 @@ impl OpenClient {
     pub fn tools(&mut self) -> Result<Vec<Value>> {
         match self {
             OpenClient::Remote(r) => r.tools(),
+            #[cfg(unix)]
+            OpenClient::Persistent(c) => c.tools(),
             OpenClient::Direct(c) => c.tools(),
         }
     }
     pub fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value> {
         match self {
             OpenClient::Remote(r) => r.call(tool, arguments),
+            #[cfg(unix)]
+            OpenClient::Persistent(c) => c.call(tool, arguments),
             OpenClient::Direct(c) => c.call(tool, arguments),
         }
     }
     pub fn close(&mut self) {
-        if let OpenClient::Direct(c) = self {
-            c.close();
+        match self {
+            OpenClient::Direct(c) => c.close(),
+            // Upstream's PersistentClient exit is a no-op (the daemon idles out); Remote has
+            // no close either.
+            _ => {}
         }
     }
 }

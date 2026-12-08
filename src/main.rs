@@ -87,6 +87,11 @@ enum McpCommand {
         #[arg(value_name = "ARGS_JSON")]
         args: Option<String>,
     },
+    /// Run a server's persistent daemon (internal; spawned by persistent clients).
+    #[command(name = "_daemon", hide = true)]
+    Daemon {
+        name: String,
+    },
 }
 
 fn main() {
@@ -162,7 +167,7 @@ fn real_main() -> anyhow::Result<()> {
                         .and_then(Value::as_object)
                         .and_then(|m| m.get(&name))
                         .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
-                    let mut client = mcp::Client::new(&name, spec, None)?;
+                    let mut client = freehand::acp_mcp::open_client(&name, spec, mcp::TIMEOUT_S)?;
                     let tools = client.tools()?;
                     for t in tools {
                         let tname = t.get("name").and_then(Value::as_str).unwrap_or("?");
@@ -179,7 +184,7 @@ fn real_main() -> anyhow::Result<()> {
                         .and_then(Value::as_object)
                         .and_then(|m| m.get(&name))
                         .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
-                    let mut client = mcp::Client::new(&name, spec, None)?;
+                    let mut client = freehand::acp_mcp::open_client(&name, spec, mcp::TIMEOUT_S)?;
                     let arguments = args
                         .as_deref()
                         .map(|s| serde_json::from_str(s).map_err(|e| anyhow::anyhow!("invalid args JSON: {e}")))
@@ -189,6 +194,29 @@ fn real_main() -> anyhow::Result<()> {
                     println!("{}", mcp::result_text(&result, None));
                     client.close();
                     Ok(())
+                }
+                McpCommand::Daemon { name } => {
+                    let settings = session::read_settings()?;
+                    let known = mcp::servers(&settings);
+                    let spec = match known.iter().find(|(n, _)| n == &name) {
+                        Some((_, spec)) => spec.clone(),
+                        None => {
+                            let names: Vec<&str> = known.iter().map(|(n, _)| n.as_str()).collect();
+                            if names.is_empty() {
+                                eprintln!("No MCP server is called '{name}'; none is set up (`freehand mcp add`).");
+                            } else {
+                                eprintln!("No MCP server is called '{name}'; there are: {}.", names.join(", "));
+                            }
+                            std::process::exit(2);
+                        }
+                    };
+                    #[cfg(unix)]
+                    std::process::exit(mcp::serve_daemon(&name, &spec, mcp::DAEMON_IDLE_S));
+                    #[cfg(not(unix))]
+                    {
+                        let _ = &spec;
+                        std::process::exit(1);
+                    }
                 }
             },
         };

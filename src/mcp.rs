@@ -20,7 +20,7 @@
 /// (sampling, roots, elicitation) are answered "not supported".
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -120,6 +120,265 @@ pub fn sock_call(sock_path: &std::path::Path, payload: &Value, timeout: f64) -> 
         Some(Value::String(s)) if !s.is_empty() => bail!(McpError::Other { msg: s.clone() }),
         Some(v) if !v.is_null() => bail!(McpError::Other { msg: v.to_string() }),
         _ => Ok(data),
+    }
+}
+
+/// Stable Unix socket path for a persistent stdio server (changes when its command, args or env change).
+#[cfg(unix)]
+pub fn socket_path(name: &str, spec: &Value) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut env = Map::new();
+    if let Some(obj) = spec.get("env").filter(|v| crate::export::py_truthy(v)).and_then(Value::as_object) {
+        let mut entries: Vec<(&String, &Value)> = obj.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (k, v) in entries {
+            let expanded = expand(&crate::export::py_str_value(v));
+            env.insert(k.clone(), json!(expanded));
+        }
+    }
+    // json.dumps(..., sort_keys=True) with default separators: keys inserted sorted.
+    let mut payload = Map::new();
+    payload.insert(
+        "args".to_string(),
+        spec.get("args").filter(|v| crate::export::py_truthy(v)).cloned().unwrap_or_else(|| json!([])),
+    );
+    payload.insert("command".to_string(), spec.get("command").cloned().unwrap_or(Value::Null));
+    payload.insert("cwd".to_string(), spec.get("cwd").cloned().unwrap_or(Value::Null));
+    payload.insert("env".to_string(), Value::Object(env));
+    let digest = Sha256::digest(crate::export::py_json_dumps(&Value::Object(payload)).as_bytes());
+    let sig: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+
+    let root = crate::config::home().join("mcp");
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root);
+    }
+    // Unix socket paths are limited (~104 bytes on macOS), so keep the basename short.
+    let short: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-') { c } else { '_' })
+        .take(20)
+        .collect();
+    let path = root.join(format!("{short}-{sig}.sock"));
+    if path.as_os_str().as_bytes().len() > 96 {
+        let uid = unsafe { libc::getuid() };
+        std::env::temp_dir().join(format!("fh-mcp-{uid}-{sig}.sock"))
+    } else {
+        path
+    }
+}
+
+fn py_repr(v: &Value) -> String {
+    match v {
+        Value::Null => "None".to_string(),
+        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        Value::String(s) => format!("'{s}'"),
+        other => crate::export::py_json_dumps(other),
+    }
+}
+
+/// Keep one stdio MCP server alive behind a 0600 Unix domain socket until idle for *idle_s* seconds.
+#[cfg(unix)]
+pub fn serve_daemon(name: &str, spec: &Value, idle_s: f64) -> i32 {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let sock_path = socket_path(name, spec);
+    let _ = std::fs::remove_file(&sock_path);
+    let old_umask = unsafe { libc::umask(0o177) };
+    let bind_result = UnixListener::bind(&sock_path);
+    if bind_result.is_ok() {
+        let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
+    }
+    unsafe { libc::umask(old_umask) };
+    let listener = match bind_result {
+        Ok(l) => l,
+        Err(_) => return 1,
+    };
+    if listener.set_nonblocking(true).is_err() {
+        let _ = std::fs::remove_file(&sock_path);
+        return 1;
+    }
+    let mut owned_spec = spec.as_object().cloned().unwrap_or_default();
+    owned_spec.insert("persistent".to_string(), json!(false));
+    let mut client = match Client::new(name, &Value::Object(owned_spec), None) {
+        Ok(c) => c,
+        Err(_) => {
+            let _ = std::fs::remove_file(&sock_path);
+            return 1;
+        }
+    };
+
+    let idle = Duration::from_secs_f64(if idle_s.is_finite() && idle_s > 0.0 { idle_s } else { DAEMON_IDLE_S });
+    let mut last_active = std::time::Instant::now();
+    'serve: while last_active.elapsed() < idle {
+        let mut conn = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        last_active = std::time::Instant::now();
+        let _ = conn.set_read_timeout(Some(Duration::from_secs_f64(TIMEOUT_S)));
+        let _ = conn.set_write_timeout(Some(Duration::from_secs_f64(TIMEOUT_S)));
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 65536];
+        while !buf.ends_with(b"\n") {
+            match conn.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(_) => break,
+            }
+        }
+        let text = String::from_utf8_lossy(&buf);
+        let parsed: std::result::Result<Value, String> = if text.is_empty() {
+            serde_json::from_str("{}").map_err(|e| e.to_string())
+        } else {
+            serde_json::from_str(&text).map_err(|e| e.to_string())
+        };
+        let mut stop = false;
+        let reply: Value = match parsed {
+            Err(e) => json!({"error": if e.is_empty() { "Error".to_string() } else { e }}),
+            Ok(req) => {
+                let op = req.get("op").cloned().unwrap_or(Value::Null);
+                let call_reply = |client: &mut Client, req: &Value| -> Value {
+                    let tool = req
+                        .get("tool")
+                        .filter(|v| crate::export::py_truthy(v))
+                        .map(crate::export::py_str_value)
+                        .unwrap_or_default();
+                    let arguments = req.get("arguments").filter(|v| crate::export::py_truthy(v));
+                    match arguments {
+                        None => match client.call(&tool, &json!({})) {
+                            Ok(result) => json!({"result": result}),
+                            Err(e) => json!({"error": e.to_string()}),
+                        },
+                        Some(a) if a.is_object() => match client.call(&tool, a) {
+                            Ok(result) => json!({"result": result}),
+                            Err(e) => json!({"error": e.to_string()}),
+                        },
+                        Some(_) => json!({"error": "arguments must be an object"}),
+                    }
+                };
+                match op.as_str() {
+                    Some("ping") => json!({"ok": true}),
+                    Some("tools") => match client.tools() {
+                        Ok(tools) => json!({"tools": tools}),
+                        Err(e) => json!({"error": e.to_string()}),
+                    },
+                    Some("call") => call_reply(&mut client, &req),
+                    Some("stop") => {
+                        let _ = conn.write_all(b"{\"ok\":true}\n");
+                        stop = true;
+                        json!({})
+                    }
+                    _ => json!({"error": format!("unknown op {}", py_repr(&op))}),
+                }
+            }
+        };
+        if stop {
+            break 'serve;
+        }
+        let mut line = crate::export::py_json_dumps_utf8(&reply);
+        line.push('\n');
+        let _ = conn.write_all(line.as_bytes());
+        last_active = std::time::Instant::now();
+    }
+    client.close();
+    drop(listener);
+    let _ = std::fs::remove_file(&sock_path);
+    0
+}
+
+/// Talks to a persistent stdio MCP daemon (starting it on demand); same interface as Client.
+#[cfg(unix)]
+pub struct PersistentClient {
+    name: String,
+    timeout: f64,
+    sock: PathBuf,
+    ensured: bool,
+}
+
+#[cfg(unix)]
+impl PersistentClient {
+    pub fn new(name: &str, spec: &Value, timeout: Option<f64>) -> Self {
+        PersistentClient {
+            name: name.to_string(),
+            timeout: timeout.unwrap_or(TIMEOUT_S),
+            sock: socket_path(name, spec),
+            ensured: false,
+        }
+    }
+
+    pub fn socket(&self) -> &PathBuf {
+        &self.sock
+    }
+
+    fn ping_ok(&self) -> bool {
+        sock_call(&self.sock, &json!({"op": "ping"}), 2.0).is_ok()
+    }
+
+    pub fn ensure(&mut self) -> Result<()> {
+        if self.sock.exists() {
+            if self.ping_ok() {
+                self.ensured = true;
+                return Ok(());
+            }
+            let _ = std::fs::remove_file(&self.sock);
+        }
+        let exe = std::env::current_exe().context("could not find this executable to start the MCP daemon")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("mcp")
+            .arg("_daemon")
+            .arg(&self.name)
+            .stdin(ProcessStdio::null())
+            .stdout(ProcessStdio::null())
+            .stderr(ProcessStdio::null());
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0); // upstream: start_new_session=True
+        }
+        cmd.spawn().context("could not start the persistent MCP daemon")?;
+        let wait_s = self.timeout.min(15.0).max(0.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs_f64(wait_s);
+        loop {
+            if self.sock.exists() && self.ping_ok() {
+                self.ensured = true;
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        bail!(McpError::Other { msg: "the persistent server did not start in time".to_string() })
+    }
+
+    fn ensure_once(&mut self) -> Result<()> {
+        if self.ensured {
+            Ok(())
+        } else {
+            self.ensure()
+        }
+    }
+
+    pub fn tools(&mut self) -> Result<Vec<Value>> {
+        self.ensure_once()?;
+        let reply = sock_call(&self.sock, &json!({"op": "tools"}), self.timeout)?;
+        Ok(reply.get("tools").and_then(Value::as_array).cloned().unwrap_or_default())
+    }
+
+    pub fn call(&mut self, tool: &str, arguments: &Value) -> Result<Value> {
+        self.ensure_once()?;
+        let reply = sock_call(&self.sock, &json!({"op": "call", "tool": tool, "arguments": arguments}), self.timeout)?;
+        match reply.get("result") {
+            Some(v) if v.is_object() => Ok(v.clone()),
+            _ => Ok(json!({})),
+        }
     }
 }
 
