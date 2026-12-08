@@ -279,6 +279,59 @@ pub fn said_item(_provider: &str, text: &str) -> Option<serde_json::Value> {
     }))
 }
 
+/// A run of shell commands is summed up by kind: what it searched, read and listed, and what else it ran.
+pub const KINDS: &[(&str, (&str, &str, &str, &str))] = &[
+    ("search", ("Searching for", "Searched for", "pattern", "patterns")),
+    ("read", ("Reading", "Read", "file", "files")),
+    ("list", ("Listing", "Listed", "directory", "directories")),
+    ("run", ("Running", "Ran", "shell command", "shell commands")),
+];
+
+/// A renderable built when it is drawn, at the width it is drawn at.
+pub struct Deferred {
+    pub build: Box<dyn Fn() -> String>,
+    pub redraw: Option<Box<dyn Fn()>>,
+    pub tag: String,
+}
+
+impl Deferred {
+    pub fn bind(&mut self, redraw: Box<dyn Fn()>) {
+        self.redraw = Some(redraw);
+    }
+
+    pub fn changed(&mut self) {
+        if let Some(redraw) = self.redraw.as_mut() {
+            redraw();
+        }
+    }
+}
+
+/// A struct holding a list of shell commands between two other things.
+pub struct Commands {
+    pub calls: Vec<serde_json::Value>,
+    pub done: bool,
+    pub block: Option<Deferred>,
+    pub printed: bool,
+}
+
+impl Commands {
+    pub fn new() -> Self {
+        Self {
+            calls: Vec::new(),
+            done: false,
+            block: None,
+            printed: false,
+        }
+    }
+}
+
+/// A shell command entry: command, result (None while running).
+#[derive(Clone)]
+pub struct CommandEntry {
+    pub command: String,
+    pub result: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,7 +23,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `__main__.py` | `src/main.rs` | partial | main entry point |
 | `server.py` | — | missing | HTTP server not implemented |
 | `tui.py` | — | missing | TUI not implemented |
-| `ui.py` | `src/ui.rs` | partial | Standalone functions ported: EFFORTS, ALIASES, GATEWAY_DOC, INDENT, TAIL_LINES, WAIT_NOTE_S, MCP_TIMEOUT_S, PERMISSION_KEYS, DIFF_LINES, REPLAY_STEPS, SCROLLBACK_LINES, IRREGULAR, NOT_VERBS; compaction_note, past_tense, size_text, kfmt, edit_note, viewed_note, cost_text, status_text, context_share, footer_parts, key_text, service_text, plan_text, user_item_text, short_path, command_kind, summary_text, plain_line, paste_lines, bash_parts, tail_lines, said_item. Markdown rendering classes (_Heading, _CodeBlock, etc.), Renderer class, Interactive class remaining |
+| `ui.py` | `src/ui.rs` | partial | Standalone functions ported: EFFORTS, ALIASES, GATEWAY_DOC, INDENT, TAIL_LINES, WAIT_NOTE_S, MCP_TIMEOUT_S, PERMISSION_KEYS, DIFF_LINES, REPLAY_STEPS, SCROLLBACK_LINES, IRREGULAR, NOT_VERBS; compaction_note, past_tense, size_text, kfmt, edit_note, viewed_note, cost_text, status_text, context_share, footer_parts, key_text, service_text, plan_text, user_item_text, short_path, command_kind, summary_text, plain_line, paste_lines, bash_parts, tail_lines, said_item. KINDS constant, Deferred class, Commands struct, CommandEntry struct. Renderer class, Interactive class, Spinner class, Markdown rendering classes remaining |
 | `web/` | — | missing | Web frontend not implemented |
 | `desktop/` | — | missing | Desktop app not implemented |
 | `auth` (cli Login) | `src/auth.rs` | partial | ChatGPT OAuth authorize/token/refresh, auth.json |
