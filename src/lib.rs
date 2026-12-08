@@ -5,6 +5,7 @@ pub mod config;
 pub mod daemon;
 pub mod gitflow;
 pub mod connections;
+pub mod copilot_bridge;
 pub mod modelmetadata;
 pub mod modelicons;
 pub mod mcp;

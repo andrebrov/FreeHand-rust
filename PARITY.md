@@ -51,7 +51,7 @@ Discovered by census of `src/freehand/`; port in size order, smallest first.
 | Upstream module | Lines | Status | Notes |
 |---|---|---|---|
 | `workbench_state.py` | 89 | missing | SQLite UI state (needs rusqlite or equivalent); KEYS allowlist, draft revision seqs, 48MB/96MB limits |
-| `copilot_bridge.py` | 296 | missing | Copilot SDK bridge (referenced by ui models discovery) |
+| `copilot_bridge.py` | 296 | partial | Pure-logic port in `src/copilot_bridge.rs`: `history()` transcript import (text/inline-base64 images, tool call + execution events, 400 on remote/path images or unsupported parts/roles), `check_policy()` fail-closed managed-settings gate (403), streaming `Turn` accumulator (message/reasoning deltas, usage mapping, chunk-completion, sanitized `session.error`, refusal holds tool calls, `max_tool_turns` handoff not an error, duplicate toolCallId dedupe, length→incomplete), `options()`/`login_options()` disposable-session params, `call_params()` declaration-only tool defs + reasoning-effort gating; SDK session execution (`call`/`login`/`serve` against Python `copilot` package) intentionally stays in upstream Python adapter process — no Rust Copilot SDK exists |
 | `export.py` | 375 | missing | transcript export |
 | `acp.py` | 444 | missing | Agent Client Protocol (listed above against provider.rs) |
 | `acp_mcp.py` | 329 | missing | ACP↔MCP bridge |
