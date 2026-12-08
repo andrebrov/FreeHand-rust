@@ -665,6 +665,263 @@ pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<Value> {
     found
 }
 
+/// Default reasoning effort for new sessions.
+pub const DEFAULT_REASONING_EFFORT: &str = "high";
+/// Settings keys that come from the person's settings file (not provider-specific).
+pub const USER_SETTINGS: [&str; 18] = [
+    "model", "reasoning_effort", "api_base", "auth", "api_key_env", "bash_timeout_s", "request_extra",
+    "shell_environment_policy", "retry_budget_s", "request_max_retries", "stream_max_retries",
+    "unbounded_connection_retries", "stream_idle_timeout_ms", "compaction", "progress_updates",
+    "next_question", "context_window", "max_output_tokens",
+];
+pub const RETRY_BUDGET_S: Option<f64> = None;
+
+/// What a trust decision is recorded for: the repository a folder is in, or the folder itself.
+pub fn project_key(cwd: &Path) -> String {
+    let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let root = std::process::Command::new("git")
+        .args(["-C", resolved.to_str().unwrap_or(""), "rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .and_then(|o| if o.status.success() { Some(o.stdout) } else { None })
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string());
+    root.unwrap_or_else(|| resolved.to_string_lossy().to_string())
+}
+
+/// True or False once the person has said whether they trust this folder, else None.
+pub fn trust(cwd: &Path) -> Option<bool> {
+    let settings = load_settings();
+    let projects = settings.get("projects").and_then(Value::as_object);
+    let level = projects.and_then(|p| p.get(&project_key(cwd))).and_then(Value::as_str);
+    match level {
+        Some("trusted") => Some(true),
+        Some("untrusted") => Some(false),
+        _ => None,
+    }
+}
+
+/// Set whether the person trusts *cwd*.
+pub fn set_trust(cwd: &Path, trusted: bool) -> Result<()> {
+    let _unlock = _settings_lock();
+    let mut data = read_settings()?;
+    let mut projects: serde_json::Map<String, Value> = data
+        .get("projects")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    projects.insert(project_key(cwd), json!(if trusted { "trusted" } else { "untrusted" }));
+    data["projects"] = Value::Object(projects);
+    write_settings(&data)
+}
+
+/// The reasoning efforts to offer for *model* at the config's service.
+pub fn model_efforts(config: &Value, model: Option<&str>) -> Vec<String> {
+    let name = model.unwrap_or(config.get("model").and_then(Value::as_str).unwrap_or(""));
+    let cached = modelmetadata::clean_efforts(models_cache().get("efforts").unwrap_or(&Value::Null));
+    let found = modelmetadata::efforts(&[cached, modelmetadata::bundled_efforts()], config.get("api_base").and_then(Value::as_str).unwrap_or(""), name);
+    match found {
+        Some(levels) => levels.into_iter().map(|l| l).collect(),
+        None => modelmetadata::DEFAULT_EFFORTS.iter().map(|s| s.to_string()).collect(),
+    }
+}
+
+/// The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place.
+pub fn fit_effort(effort: Option<&str>, efforts: &[String]) -> String {
+    if efforts.is_empty() {
+        return effort.unwrap_or(DEFAULT_REASONING_EFFORT).to_string();
+    }
+    let levels = modelmetadata::LEVELS;
+    let at = levels.iter().position(|&l| l == effort.unwrap_or(DEFAULT_REASONING_EFFORT))
+        .unwrap_or_else(|| levels.iter().position(|&l| l == DEFAULT_REASONING_EFFORT).unwrap_or(0));
+    let choices: Vec<&str> = efforts.iter().filter(|e| **e != "none").map(|s| s.as_str()).collect();
+    let choices = if choices.is_empty() { efforts.iter().map(|s| s.as_str()).collect() } else { choices };
+    choices.into_iter()
+        .min_by_key(|e| {
+            let ei = levels.iter().position(|&l| l == *e).unwrap_or(0);
+            (ei.abs_diff(at), -(ei as isize))
+        })
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| effort.unwrap_or(DEFAULT_REASONING_EFFORT).to_string())
+}
+
+/// Only explicitly configured per-model options override connection defaults.
+pub fn model_changes(config: &Value, model: &str) -> Value {
+    let options = config.get("model_options").and_then(Value::as_object);
+    let mut changed = serde_json::Map::new();
+    if let Some(options) = options {
+        let defaults = config.get("model_defaults").and_then(Value::as_object);
+        let changed_effort = defaults.and_then(|d| d.get("reasoning_effort")).and_then(Value::as_str).unwrap_or(DEFAULT_REASONING_EFFORT);
+        changed.insert("reasoning_effort".to_string(), json!(changed_effort));
+        if let Some(opts) = options.get(model) {
+            if let Some(opts) = opts.as_object() {
+                for (k, v) in opts {
+                    if !v.is_null() {
+                        changed.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+        }
+        if changed.get("context_window").is_none() {
+            changed.insert("context_window".to_string(), json!(context_window(model, None)));
+        }
+    } else {
+        let window = config.get("model_defaults")
+            .and_then(Value::as_object)
+            .and_then(|d| d.get("context_window"))
+            .cloned()
+            .or_else(|| context_window(model, None).map(Value::from))
+            .unwrap_or(Value::Null);
+        if !window.is_null() {
+            changed.insert("context_window".to_string(), window);
+        }
+    }
+    let effort = changed.get("reasoning_effort").and_then(Value::as_str).unwrap_or(DEFAULT_REASONING_EFFORT);
+    let fitted = fit_effort(Some(effort), &model_efforts(config, Some(model)));
+    if fitted != effort {
+        changed.insert("reasoning_effort".to_string(), json!(fitted));
+    }
+    Value::Object(changed)
+}
+
+/// The config.json a session started in *cwd* now would get: settings, gateway route, overrides.
+pub fn new_config(cwd: &Path, interactive: bool, overrides: Option<&Value>) -> Value {
+    let settings = load_settings();
+    let gw = settings.get("gateway").and_then(|g| if g.is_object() && g.get("api_base").is_some() { Some(g.clone()) } else { None });
+    let gw = if overrides.map(|o| o.get("provider").is_some()).unwrap_or(false) { None } else { gw };
+    let mut route = None;
+    if let Some(gw) = &gw {
+        let model = overrides.and_then(|o| o.get("model").and_then(Value::as_str))
+            .or_else(|| settings.get("model").and_then(Value::as_str))
+            .unwrap_or(DEFAULT_MODEL);
+        let mut route_obj = gateway_route(model, gw);
+        route_obj.as_object_mut().unwrap().insert("model".to_string(), json!(model));
+        route = Some(route_obj);
+    }
+    let name = route.as_ref().and_then(|r| r.get("provider").and_then(Value::as_str))
+        .or_else(|| overrides.and_then(|o| o.get("provider").and_then(Value::as_str)))
+        .or_else(|| settings.get("provider").and_then(Value::as_str))
+        .unwrap_or(provider::RESPONSES);
+    let prov = provider::get(name);
+    let mut config = serde_json::Map::new();
+    config.insert("provider".to_string(), json!(name));
+    config.insert("model".to_string(), json!(DEFAULT_MODELS.get().and_then(|m| m.get(name)).copied().unwrap_or(DEFAULT_MODEL)));
+    config.insert("reasoning_effort".to_string(), json!(DEFAULT_REASONING_EFFORT));
+    config.insert("workdir".to_string(), json!(cwd.to_string_lossy()));
+    config.insert("auth".to_string(), json!("auto"));
+    config.insert("api_key_env".to_string(), json!(prov.api_key_env));
+    if let Some(b) = RETRY_BUDGET_S {
+        config.insert("retry_budget_s".to_string(), json!(b));
+    }
+    if !prov.api_base.is_empty() {
+        config.insert("api_base".to_string(), json!(prov.api_base));
+    }
+    let same = route.is_some() || (settings.get("provider").and_then(Value::as_str).unwrap_or(provider::RESPONSES) == name);
+    if let Some(obj) = settings.as_object() {
+        for key in USER_SETTINGS {
+            if (same || !PROVIDER_SETTINGS.contains(&key)) && obj.get(key).is_some() {
+                config.insert(key.to_string(), obj[key].clone());
+            }
+        }
+    }
+    if let Some(r) = route {
+        if let Some(r_obj) = r.as_object() {
+            for (k, v) in r_obj {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if interactive {
+        config.insert("max_turns".to_string(), json!(Value::Null));
+        config.insert("reasoning_summary".to_string(), json!("auto"));
+        config.entry("progress_updates").or_insert_with(|| json!(true));
+    }
+    config.insert("gateway".to_string(), gw.map_or(json!(Value::Null), |g| g));
+    config.insert("connection_id".to_string(), json!(settings.get("active_connection").and_then(Value::as_str).unwrap_or("current")));
+    let model_defaults: serde_json::Map<String, Value> = ["reasoning_effort", "context_window", "max_output_tokens", "request_extra", "service_tier"]
+        .iter()
+        .filter_map(|k| overrides.and_then(|o| o.get(k)).or_else(|| config.get(*k)).map(|v| (k.to_string(), v.clone())))
+        .collect();
+    config.insert("model_defaults".to_string(), json!(model_defaults));
+    let model_str = overrides.and_then(|o| o.get("model").and_then(Value::as_str))
+        .or_else(|| config.get("model").and_then(Value::as_str))
+        .unwrap_or("")
+        .to_string();
+    let model = model_str.as_str();
+    let changes = model_changes(&Value::Object(config.clone()), model);
+    if let Value::Object(changes_obj) = changes {
+        for (k, v) in changes_obj {
+            config.insert(k, v);
+        }
+    }
+    if let Some(o) = overrides {
+        if let Some(o_obj) = o.as_object() {
+            for (k, v) in o_obj {
+                config.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if config.get("context_window").is_none() && !model.is_empty() {
+        if let Some(w) = context_window(model, None) {
+            config.insert("context_window".to_string(), json!(w));
+        }
+    }
+    let current_effort = config.get("reasoning_effort").and_then(Value::as_str);
+    let efforts = model_efforts(&Value::Object(config.clone()), Some(model));
+    let fitted = fit_effort(current_effort, &efforts);
+    config.insert("reasoning_effort".to_string(), json!(fitted));
+    Value::Object(config)
+}
+
+/// Create a new session directory under sessions_dir().
+pub fn create(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, project: bool, worktree: Option<&Value>) -> Result<PathBuf> {
+    use std::time::SystemTime;
+    let sid = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().to_string() + "-" + &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let d = sessions_dir().join(&sid);
+    fs::create_dir_all(&d)?;
+    let cwd = match cwd {
+        Some(c) => c.to_path_buf(),
+        None => {
+            let c = crate::config::home().join("workspaces").join(&sid);
+            fs::create_dir_all(&c)?;
+            c
+        }
+    };
+    let prompt = crate::PROMPT;
+    let mut prompt_with_note = prompt.to_string();
+    if interactive {
+        prompt_with_note += "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
+    }
+    fs::write(d.join("prompt.md"), prompt_with_note)?;
+    let config = new_config(&cwd, interactive, overrides);
+    let trusted_in = worktree.and_then(|w| w.get("project").and_then(Value::as_str)).map(PathBuf::from).unwrap_or(cwd.clone());
+    let project_instructions = if project { trust(&trusted_in).unwrap_or(false) } else { false };
+    let mut config_obj = config.as_object().cloned().unwrap_or_default();
+    config_obj.insert("project_instructions".to_string(), json!(project_instructions));
+    fs::write(d.join("config.json"), serde_json::to_string_pretty(&Value::Object(config_obj))? + "\n")?;
+    let mut info = serde_json::Map::new();
+    info.insert("id".to_string(), json!(sid));
+    info.insert("cwd".to_string(), json!(cwd.to_string_lossy()));
+    info.insert("project".to_string(), if project { json!(cwd.to_string_lossy().to_string()) } else { Value::Null });
+    let created = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    info.insert("created".to_string(), json!(created));
+    info.insert("interactive".to_string(), json!(interactive));
+    if let Some(wt) = worktree {
+        if project {
+            info.insert("project".to_string(), json!(wt.get("project").and_then(Value::as_str).unwrap_or("")));
+            let mut worktree_obj = serde_json::Map::new();
+            for k in ["branch", "base"] {
+                if let Some(v) = wt.get(k) {
+                    worktree_obj.insert(k.to_string(), v.clone());
+                }
+            }
+            info.insert("worktree".to_string(), json!(worktree_obj));
+        }
+    }
+    fs::write(d.join("session.json"), serde_json::to_string_pretty(&Value::Object(info))? + "\n")?;
+    Ok(d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -737,5 +994,61 @@ mod tests {
     #[test]
     fn context_window_unknown_model_none() {
         assert_eq!(context_window("totally-unknown-model-xyz", None), None);
+    }
+
+    #[test]
+    fn fit_effort_picks_nearest() {
+        let efforts = vec!["low".to_string(), "medium".to_string(), "high".to_string()];
+        assert_eq!(fit_effort(Some("low"), &efforts), "low");
+        assert_eq!(fit_effort(Some("medium"), &efforts), "medium");
+        assert_eq!(fit_effort(Some("xhigh"), &efforts), "high");
+        assert_eq!(fit_effort(Some("high"), &efforts), "high");
+        assert_eq!(fit_effort(Some("none"), &efforts), "low");
+    }
+
+    #[test]
+    fn fit_effort_no_none_option() {
+        let efforts = vec!["low".to_string(), "medium".to_string()];
+        assert_eq!(fit_effort(Some("none"), &efforts), "low");
+    }
+
+    #[test]
+    fn model_efforts_defaults_when_unknown() {
+        let config = json!({"api_base": "https://unknown.example.com/v1"});
+        let efforts = model_efforts(&config, Some("unknown-model"));
+        assert!(!efforts.is_empty());
+        assert!(!efforts.contains(&"none".to_string()));
+    }
+
+    #[test]
+    fn model_changes_uses_defaults() {
+        let config = json!({
+            "model": "gpt-6.1-sol",
+            "reasoning_effort": "high"
+        });
+        let changes = model_changes(&config, "gpt-6.1-sol");
+        // Without model_options, reasoning_effort is only inserted if fitted differs
+        assert!(changes.get("reasoning_effort").is_none() || changes.get("reasoning_effort").and_then(Value::as_str) == Some("high"));
+    }
+
+    #[test]
+    fn project_key_uses_cwd_without_git() {
+        let key = project_key(std::path::Path::new("/tmp/some-folder"));
+        assert_eq!(key, "/tmp/some-folder");
+    }
+
+    #[test]
+    fn trust_returns_none_without_settings() {
+        let result = trust(std::path::Path::new("/tmp/some-folder"));
+        assert_eq!(result, None);
+    }
+
+    #[test]
+    fn new_config_has_provider_and_model() {
+        let config = new_config(std::path::Path::new("/tmp/test-cwd"), false, None);
+        assert_eq!(config.get("provider").and_then(Value::as_str), Some(provider::RESPONSES));
+        assert_eq!(config.get("model").and_then(Value::as_str), Some(DEFAULT_MODEL));
+        assert_eq!(config.get("reasoning_effort").and_then(Value::as_str), Some(DEFAULT_REASONING_EFFORT));
+        assert_eq!(config.get("auth").and_then(Value::as_str), Some("auto"));
     }
 }
