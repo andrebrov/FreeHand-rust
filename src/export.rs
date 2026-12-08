@@ -67,7 +67,7 @@ pub fn int_or_zero(v: Option<&Value>) -> i64 {
     }
 }
 
-fn f64_or_zero(v: Option<&Value>) -> f64 {
+pub(crate) fn f64_or_zero(v: Option<&Value>) -> f64 {
     match v {
         Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
         Some(Value::String(s)) => s.trim().parse().unwrap_or(0.0),
@@ -88,23 +88,30 @@ fn take_chars(s: &str, n: usize) -> String {
 /// insertion-order keys. Needed so recovered old-journal keys match byte for byte.
 pub fn py_json_dumps(value: &Value) -> String {
     let mut out = String::new();
-    dump_into(value, &mut out);
+    dump_into(value, &mut out, true);
     out
 }
 
-fn dump_into(value: &Value, out: &mut String) {
+/// Python `json.dumps(value, ensure_ascii=False)` with default separators.
+pub fn py_json_dumps_utf8(value: &Value) -> String {
+    let mut out = String::new();
+    dump_into(value, &mut out, false);
+    out
+}
+
+fn dump_into(value: &Value, out: &mut String, ascii: bool) {
     match value {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Value::Number(n) => out.push_str(&n.to_string()),
-        Value::String(s) => dump_string(s, out),
+        Value::String(s) => dump_string(s, out, ascii),
         Value::Array(items) => {
             out.push('[');
             for (i, item) in items.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                dump_into(item, out);
+                dump_into(item, out, ascii);
             }
             out.push(']');
         }
@@ -114,16 +121,16 @@ fn dump_into(value: &Value, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                dump_string(k, out);
+                dump_string(k, out, ascii);
                 out.push_str(": ");
-                dump_into(v, out);
+                dump_into(v, out, ascii);
             }
             out.push('}');
         }
     }
 }
 
-fn dump_string(s: &str, out: &mut String) {
+fn dump_string(s: &str, out: &mut String, ascii: bool) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -134,6 +141,7 @@ fn dump_string(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
+            c if !ascii && (c as u32) >= 0x20 => out.push(c),
             c if (' '..='~').contains(&c) => out.push(c),
             c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => {
@@ -626,7 +634,7 @@ fn diff_html(patch: &str) -> String {
     format!("<div class=\"diff\">{rows}</div>")
 }
 
-fn fmt_commas(n: i64) -> String {
+pub(crate) fn fmt_commas(n: i64) -> String {
     let digits = n.unsigned_abs().to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
