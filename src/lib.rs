@@ -4,6 +4,7 @@ pub mod brand;
 pub mod config;
 pub mod connections;
 pub mod modelmetadata;
+pub mod modelicons;
 pub mod mcp;
 pub mod pricing;
 pub mod provider;
