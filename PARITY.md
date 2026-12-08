@@ -13,11 +13,11 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
 | `connections.py` | `src/connections.rs` | partial | ProviderInfo/get(), label(), identity(), materialize(), activate(), switch_provider(), credential(), saved_models(); service_preset(), overview(), validate(), clean_models(), mutate(), picker_config(), models() not yet ported |
-| `mcp.py` | `src/mcp.rs` | partial | MCP transport (Stdio, Http), Client, result_text, note; not yet wired into CLI |
+| `mcp.py` | `src/mcp.rs` | partial | MCP transport (Stdio, Http), Client, result_text, note; wired into CLI via `mcp servers/describe/tools/call` subcommands |
 | `modelmetadata.py` | `src/modelmetadata.rs` | partial | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup(); reads bundled model-metadata.json when present |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
 | `meter.py` / pricing | `src/pricing.rs` | partial | cost(), estimate_cost(), Usage, pricing table |
-| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(); create()/new_config() not yet ported |
+| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(), new_config(), create(), model_changes, fit_effort, model_efforts, trust, project_key |
 | `terminals.py` | `src/tools.rs` | partial | bash tool, env filtering, validate_args |
 | `prompt.md` | `src/lib.rs` (PROMPT) | done | include_str!("../prompt.md") |
 | `__main__.py` | `src/main.rs` | partial | main entry point |

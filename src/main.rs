@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use freehand::agent::Agent;
+use freehand::mcp;
 use freehand::session;
 use freehand::{auth, config};
 use serde_json::Value;
@@ -60,6 +61,32 @@ enum Commands {
     },
     /// Print runtime paths.
     Paths,
+    /// MCP server management.
+    Mcp {
+        #[command(subcommand)]
+        command: McpCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum McpCommand {
+    /// List configured MCP servers.
+    Servers,
+    /// Describe an MCP server (command/URL).
+    Describe {
+        name: String,
+    },
+    /// List tools exposed by an MCP server.
+    Tools {
+        name: String,
+    },
+    /// Call a tool on an MCP server.
+    Call {
+        name: String,
+        tool: String,
+        #[arg(value_name = "ARGS_JSON")]
+        args: Option<String>,
+    },
 }
 
 fn main() {
@@ -110,6 +137,60 @@ fn real_main() -> anyhow::Result<()> {
                 println!("sessions: {}", session::sessions_dir().display());
                 Ok(())
             }
+            Commands::Mcp { command } => match command {
+                McpCommand::Servers => {
+                    let settings = session::read_settings()?;
+                    for (name, spec) in mcp::servers(&settings) {
+                        println!("{}\t{}", name, mcp::describe(&spec));
+                    }
+                    Ok(())
+                }
+                McpCommand::Describe { name } => {
+                    let settings = session::read_settings()?;
+                    let spec = settings
+                        .get("mcp_servers")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(&name))
+                        .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+                    println!("{}", mcp::describe(spec));
+                    Ok(())
+                }
+                McpCommand::Tools { name } => {
+                    let settings = session::read_settings()?;
+                    let spec = settings
+                        .get("mcp_servers")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(&name))
+                        .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+                    let mut client = mcp::Client::new(&name, spec, None)?;
+                    let tools = client.tools()?;
+                    for t in tools {
+                        let tname = t.get("name").and_then(Value::as_str).unwrap_or("?");
+                        let desc = t.get("description").and_then(Value::as_str).unwrap_or("");
+                        println!("{}\t{}", tname, desc);
+                    }
+                    client.close();
+                    Ok(())
+                }
+                McpCommand::Call { name, tool, args } => {
+                    let settings = session::read_settings()?;
+                    let spec = settings
+                        .get("mcp_servers")
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get(&name))
+                        .ok_or_else(|| anyhow::anyhow!("MCP server not found: {name}"))?;
+                    let mut client = mcp::Client::new(&name, spec, None)?;
+                    let arguments = args
+                        .as_deref()
+                        .map(|s| serde_json::from_str(s).map_err(|e| anyhow::anyhow!("invalid args JSON: {e}")))
+                        .transpose()?
+                        .unwrap_or_else(|| Value::Object(Default::default()));
+                    let result = client.call(&tool, &arguments)?;
+                    println!("{}", mcp::result_text(&result, None));
+                    client.close();
+                    Ok(())
+                }
+            },
         };
     }
 
