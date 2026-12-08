@@ -20,6 +20,7 @@ pub mod tui;
 pub mod util;
 pub mod workbench;
 pub mod hooks;
+pub mod inputs;
 pub mod html_preview;
 pub mod limits;
 pub mod terminal_theme;
