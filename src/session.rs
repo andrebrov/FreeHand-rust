@@ -120,6 +120,54 @@ pub fn load_settings() -> Value {
     read_settings().unwrap_or(json!({}))
 }
 
+/// How a command the model runs reaches this Freehand: `freehand` when that name on PATH is this
+/// installation, else this executable (shell-quoted). Upstream's fallback is
+/// `<interpreter> -m freehand`; the Rust binary is the program itself, so it stands alone.
+pub fn own_command() -> String {
+    let exe = std::env::current_exe().unwrap_or_default();
+    if let Ok(path_var) = std::env::var("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("freehand");
+            let executable = is_executable(&candidate);
+            if executable {
+                if let (Ok(resolved), Some(parent)) =
+                    (candidate.canonicalize(), exe.canonicalize().ok().and_then(|p| p.parent().map(|q| q.to_path_buf())))
+                {
+                    if resolved.parent() == Some(parent.as_path()) {
+                        return "freehand".to_string();
+                    }
+                }
+                break;
+            }
+        }
+    }
+    shlex_quote(&exe.to_string_lossy())
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+/// Python `shlex.quote`: safe strings pass through, others are single-quoted.
+fn shlex_quote(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let safe = s.chars().all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+    if safe {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// Serialize config.json read-modify-write across concurrent access (within-process lock).
 pub fn _settings_lock() -> impl FnOnce() {
     let _guard = SETTINGS_MUTEX.lock().unwrap();

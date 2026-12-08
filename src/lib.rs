@@ -1,5 +1,6 @@
 pub mod agent;
 #[cfg(unix)]
+pub mod acp;
 pub mod acp_mcp;
 pub mod auth;
 pub mod brand;
