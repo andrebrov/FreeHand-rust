@@ -41,9 +41,58 @@ pub const NOT_VERBS: &[&str] = &[
     "something",
 ];
 
+fn note_int(data: &serde_json::Value, key: &str) -> i64 {
+    match data.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or_else(|| n.as_f64().unwrap_or(0.0) as i64),
+        Some(serde_json::Value::String(s)) => s.parse::<f64>().map(|f| f as i64).unwrap_or(0),
+        Some(serde_json::Value::Bool(b)) => i64::from(*b),
+        _ => 0,
+    }
+}
+
+fn note_value(data: &serde_json::Value, key: &str) -> String {
+    match data.get(key) {
+        None | Some(serde_json::Value::Null) => "None".to_string(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+        Some(v) => v.to_string(),
+    }
+}
+
 pub fn compaction_note(data: &serde_json::Value) -> String {
-    let items = data.get("items").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0);
-    format!("[compaction: {} items]", items)
+    let error_truthy = match data.get("error") {
+        None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+        Some(serde_json::Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        Some(serde_json::Value::String(s)) => !s.is_empty(),
+        Some(serde_json::Value::Array(a)) => !a.is_empty(),
+        Some(serde_json::Value::Object(o)) => !o.is_empty(),
+        Some(_) => true,
+    };
+    if error_truthy {
+        let msg = match data.get("error") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::Bool(b)) => if *b { "True" } else { "False" }.to_string(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        };
+        return format!("Context compaction skipped: {msg}");
+    }
+    let commas = |n: i64| {
+        let digits = n.unsigned_abs().to_string();
+        let mut out = String::new();
+        for (i, c) in digits.chars().enumerate() {
+            if i > 0 && (digits.len() - i) % 3 == 0 {
+                out.push(',');
+            }
+            out.push(c);
+        }
+        if n < 0 { format!("-{out}") } else { out }
+    };
+    format!(
+        "Context compacted: {} → ~{} tokens; original transcript archived",
+        commas(note_int(data, "tokens_before")),
+        commas(note_int(data, "estimated_tokens_after"))
+    )
 }
 
 pub fn past_tense(title: &str) -> String {
@@ -80,13 +129,65 @@ pub fn kfmt(n: f64) -> String {
 }
 
 pub fn edit_note(data: &serde_json::Value) -> String {
-    let path = data.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let op = data.get("op").and_then(|v| v.as_str()).unwrap_or("");
-    format!("[{} {}]", op, path)
+    let t0 = note_int(data, "tokens_before");
+    let t1 = data.get("tokens_after_est").filter(|v| !v.is_null());
+    let mut note = if t0 != 0 {
+        if let Some(t1) = t1 {
+            let t1f = match t1 {
+                serde_json::Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                serde_json::Value::String(s) => s.parse().unwrap_or(0.0),
+                _ => 0.0,
+            };
+            format!("{} → ≈{} tokens ({:+.0}%)", kfmt(t0 as f64), kfmt(t1f), 100.0 * (t1f - t0 as f64) / t0 as f64)
+        } else {
+            format!("{} → {} items", note_value(data, "before"), note_value(data, "after"))
+        }
+    } else {
+        format!("{} → {} items", note_value(data, "before"), note_value(data, "after"))
+    };
+    let images = note_int(data, "images_after") - note_int(data, "images_before");
+    if images != 0 {
+        note += &format!(" · {:+} image{}", images, if images.abs() != 1 { "s" } else { "" });
+    }
+    note
 }
 
 pub fn viewed_note(viewed: &[serde_json::Value]) -> String {
-    format!("[viewed {} files]", viewed.len())
+    let sizes: Vec<String> = viewed.iter().map(|v| {
+        let w_truthy = match v.get("w") {
+            None | Some(serde_json::Value::Null) | Some(serde_json::Value::Bool(false)) => false,
+            Some(serde_json::Value::Number(n)) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+            Some(serde_json::Value::String(s)) => !s.is_empty(),
+            Some(serde_json::Value::Array(a)) => !a.is_empty(),
+            Some(serde_json::Value::Object(o)) => !o.is_empty(),
+            Some(_) => true,
+        };
+        let w = if w_truthy { v.get("w") } else { None };
+        match w {
+            Some(w) => {
+                let w = match w { serde_json::Value::String(s) => s.clone(), other => other.to_string() };
+                let h = match v.get("h") {
+                    None | Some(serde_json::Value::Null) => "None".to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                };
+                format!("{w}×{h}")
+            }
+            None => {
+                let kb = match v.get("kb") {
+                    None | Some(serde_json::Value::Null) => "0".to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                };
+                format!("{kb} KB")
+            }
+        }
+    }).collect();
+    let mut shown = sizes[..sizes.len().min(3)].join(", ");
+    if sizes.len() > 3 {
+        shown += &format!(", +{}", sizes.len() - 3);
+    }
+    format!("{} image{} · {}", viewed.len(), if viewed.len() != 1 { "s" } else { "" }, shown)
 }
 
 pub fn cost_text(agent: &Agent, long: bool) -> String {

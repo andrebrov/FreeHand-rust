@@ -5,6 +5,7 @@ pub mod auth;
 pub mod brand;
 pub mod config;
 pub mod daemon;
+pub mod export;
 pub mod gitflow;
 pub mod connections;
 pub mod copilot_bridge;
