@@ -418,21 +418,8 @@ pub fn duration(seconds: f64) -> String {
     format!("{}h {:02}m", h, m)
 }
 
-/// Color theme palettes (mapping to upstream FreeHand `style.PALETTES`).
-pub static PALETTES: Lazy<Vec<(&'static str, serde_json::Value)>> = Lazy::new(|| {
-    vec![
-        ("dark", serde_json::json!({
-            "accent": "#A48BFF", "text": "#F5F5F2", "dim": "#9C9CA1", "rule": "#55555C", "ok": "#5CC98B",
-            "err": "#FF6B6B", "warn": "#F2B84B", "code": "#8FB6FF", "shell": "#FF4D8D", "str": "#9AD9AE", "num": "#EDC27A",
-            "add_bg": "#14361F", "del_bg": "#451A20", "add": "#7EE2A8", "del": "#FFA8B4", "band": "#26262B",
-        })),
-        ("light", serde_json::json!({
-            "accent": "#6B3FF2", "text": "#0B0B0C", "dim": "#66666B", "rule": "#B4B4AE", "ok": "#1A7F37",
-            "err": "#CF222E", "warn": "#8F5F00", "code": "#2A5FD1", "shell": "#D92A5E", "str": "#22723F", "num": "#8A5300",
-            "add_bg": "#DCF3E0", "del_bg": "#FBE2E0", "add": "#1A7F37", "del": "#CF222E", "band": "#E9E9E4",
-        })),
-    ]
-});
+/// Color theme palettes (upstream FreeHand `style.PALETTES`, now in `crate::style`).
+pub use crate::style::PALETTES;
 
 /// A run of shell commands is summed up by kind: what it searched, read and listed, and what else it ran.
 pub const KINDS: &[(&str, (&str, &str, &str, &str))] = &[
