@@ -13,7 +13,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
 | `connections.py` | `src/provider.rs` | partial | HTTP provider send, headers, retries |
-| `mcp.py` | `src/provider.rs` | missing | MCP transport not implemented |
+| `mcp.py` | `src/mcp.rs` | partial | MCP transport (Stdio, Http), Client, result_text, note; not yet wired into CLI |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
 | `meter.py` / pricing | `src/pricing.rs` | partial | cost(), estimate_cost(), Usage, pricing table |
 | `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings |
