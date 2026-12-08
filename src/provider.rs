@@ -13,6 +13,22 @@ pub const ANTHROPIC: &str = "anthropic";
 pub const CHAT: &str = "openai-chat";
 pub const COPILOT: &str = "github-copilot";
 
+/// Provider metadata for connections: name, default API base, default API key env var.
+pub struct ProviderInfo {
+    pub name: &'static str,
+    pub api_base: &'static str,
+    pub api_key_env: &'static str,
+}
+
+pub fn get(name: &str) -> ProviderInfo {
+    match name {
+        ANTHROPIC => ProviderInfo { name: ANTHROPIC, api_base: "https://api.anthropic.com", api_key_env: "ANTHROPIC_API_KEY" },
+        CHAT => ProviderInfo { name: CHAT, api_base: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" },
+        COPILOT => ProviderInfo { name: COPILOT, api_base: "https://api.githubcopilot.com", api_key_env: "COPILOT_GITHUB_TOKEN" },
+        _ => ProviderInfo { name: RESPONSES, api_base: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Call {
     pub call_id: Option<String>,

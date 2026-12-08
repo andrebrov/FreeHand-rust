@@ -13,6 +13,29 @@ use std::path::PathBuf;
 pub struct AuthStore {
     pub active: Option<String>,
     pub accounts: BTreeMap<String, Account>,
+    pub api_keys: BTreeMap<String, String>,
+}
+
+impl AuthStore {
+    pub fn has_login(&self) -> bool {
+        self.active.is_some() && !self.accounts.is_empty()
+    }
+
+    pub fn api_keys(&self) -> &BTreeMap<String, String> {
+        &self.api_keys
+    }
+
+    pub fn set_api_key(&mut self, env: &str, key: Option<&str>) -> Result<()> {
+        match key {
+            Some(k) if !k.is_empty() => {
+                self.api_keys.insert(env.to_string(), k.to_string());
+            }
+            _ => {
+                self.api_keys.remove(env);
+            }
+        }
+        write_store(self)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -256,6 +279,16 @@ fn urlencoding_decode(value: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn google_problem() -> Option<String> {
+    if std::env::var("GOOGLE_APPLICATION_CREDENTIALS").is_ok() {
+        return None;
+    }
+    if std::env::var("GCLOUD_PROJECT").is_ok() {
+        return None;
+    }
+    Some("Google Cloud sign-in not configured".into())
 }
 
 pub fn login_hint(cfg: &Config) -> String {

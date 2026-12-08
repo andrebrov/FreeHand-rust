@@ -9,8 +9,68 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static SETTINGS_MUTEX: Mutex<()> = Mutex::new(());
+
+/// Provider settings that belong to a connection profile.
+pub const PROVIDER_SETTINGS: [&str; 9] = [
+    "model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
+    "max_output_tokens", "model_options", "service_tier",
+];
+
+/// All settings that describe a connection (provider + provider settings).
+pub const CONNECTION_SETTINGS: [&str; 12] = [
+    "provider", "gateway", "reasoning_effort",
+    "model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
+    "max_output_tokens", "model_options", "service_tier",
+];
+
+/// Built-in service presets for connections (label, provider, api_key_env, api_base, default_model).
+static SERVICES_MAP: OnceLock<HashMap<&'static str, Value>> = OnceLock::new();
+
+pub fn services() -> &'static HashMap<&'static str, Value> {
+    SERVICES_MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        m.insert("openai", json!({"label": "OpenAI", "provider": provider::RESPONSES, "api_key_env": "OPENAI_API_KEY"}));
+        m.insert("anthropic", json!({"label": "Anthropic", "provider": provider::ANTHROPIC, "api_key_env": "ANTHROPIC_API_KEY"}));
+        m.insert("openrouter", json!({"label": "OpenRouter", "provider": provider::CHAT, "api_key_env": "OPENROUTER_API_KEY", "api_base": "https://openrouter.ai/api/v1", "model": "anthropic/claude-opus-5.5"}));
+        m.insert("gemini", json!({"label": "Google Gemini", "provider": provider::CHAT, "api_key_env": "GEMINI_API_KEY", "api_base": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-4-neon"}));
+        m.insert("deepseek", json!({"label": "DeepSeek", "provider": provider::CHAT, "api_key_env": "DEEPSEEK_API_KEY", "api_base": "https://api.deepseek.com/v1", "model": "deepseek-v4-pro"}));
+        m.insert("kimi", json!({"label": "Moonshot Kimi", "provider": provider::CHAT, "api_key_env": "MOONSHOT_API_KEY", "api_base": "https://api.moonshot.ai/v1", "model": "kimi-k3.1-pro"}));
+        m.insert("kimi-cn", json!({"label": "Moonshot Kimi (CN)", "provider": provider::CHAT, "api_key_env": "MOONSHOT_API_KEY", "api_base": "https://api.moonshot.cn/v1", "model": "kimi-k3.1-pro"}));
+        m.insert("qwen", json!({"label": "Alibaba Qwen", "provider": provider::CHAT, "api_key_env": "DASHSCOPE_API_KEY", "api_base": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"}));
+        m.insert("qwen-cn", json!({"label": "Alibaba Qwen (CN)", "provider": provider::CHAT, "api_key_env": "DASHSCOPE_API_KEY", "api_base": "https://dashscope.aliyuncs.com/compatible-mode/v1", "model": "qwen3.8-max"}));
+        m.insert("zai", json!({"label": "Z.ai GLM", "provider": provider::CHAT, "api_key_env": "ZAI_API_KEY", "api_base": "https://api.z.ai/api/paas/v4", "model": "glm-5.3"}));
+        m.insert("zhipu", json!({"label": "Zhipu GLM (CN)", "provider": provider::CHAT, "api_key_env": "ZHIPU_API_KEY", "api_base": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-5.3"}));
+        m.insert("minimax", json!({"label": "MiniMax", "provider": provider::CHAT, "api_key_env": "MINIMAX_API_KEY", "api_base": "https://api.minimax.io/v1", "model": "MiniMax-M3"}));
+        m.insert("minimax-cn", json!({"label": "MiniMax (CN)", "provider": provider::CHAT, "api_key_env": "MINIMAX_API_KEY", "api_base": "https://api.minimax.cn/v1", "model": "MiniMax-M3"}));
+        m.insert("xai", json!({"label": "xAI", "provider": provider::CHAT, "api_key_env": "XAI_API_KEY", "api_base": "https://api.x.ai/v1", "model": "grok-4.7"}));
+        m.insert("groq", json!({"label": "Groq", "provider": provider::CHAT, "api_key_env": "GROQ_API_KEY", "api_base": "https://api.groq.com/openai/v1", "model": "openai/gpt-oss-120b"}));
+        m.insert("mistral", json!({"label": "Mistral", "provider": provider::CHAT, "api_key_env": "MISTRAL_API_KEY", "api_base": "https://api.mistral.ai/v1", "model": "mistral-large-4"}));
+        m.insert("bedrock", json!({"label": "Amazon Bedrock", "provider": provider::ANTHROPIC, "api_key_env": "AWS_BEARER_TOKEN_BEDROCK", "api_base": "https://bedrock-runtime.{region}.amazonaws.com/anthropic", "model": DEFAULT_MODEL, "region": "us-east-1"}));
+        m.insert("bedrock-openai", json!({"label": "Bedrock (OpenAI API)", "provider": provider::CHAT, "api_key_env": "AWS_BEARER_TOKEN_BEDROCK", "api_base": "https://bedrock-runtime.{region}.amazonaws.com/openai/v1", "model": "openai.gpt-oss-120b-1:0", "region": "us-east-1"}));
+        m.insert("azure", json!({"label": "Azure OpenAI", "provider": provider::RESPONSES, "api_key_env": "AZURE_OPENAI_API_KEY", "api_base": "https://{resource}.openai.azure.com/openai/v1", "model": DEFAULT_MODEL, "deployment": true}));
+        m.insert("azure-claude", json!({"label": "Azure Foundry Claude", "provider": provider::ANTHROPIC, "api_key_env": "ANTHROPIC_FOUNDRY_API_KEY", "api_base": "https://{resource}.services.ai.azure.com/anthropic", "model": "claude-opus-5-5", "deployment": true}));
+        m.insert("vertex", json!({"label": "Google Vertex AI", "provider": provider::CHAT, "auth": "google", "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/endpoints/openapi", "model": "google/gemini-4-neon"}));
+        m.insert("vertex-claude", json!({"label": "Vertex AI Claude", "provider": provider::ANTHROPIC, "auth": "google", "api_base": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global", "model": "claude-opus-5-5"}));
+        m
+    })
+}
+
+/// What a preset's address leaves open ("{region}"), pattern a value must match, and how it is described.
+static PLACES_MAP: OnceLock<HashMap<&'static str, (&'static str, &'static str)>> = OnceLock::new();
+
+pub fn places() -> &'static HashMap<&'static str, (&'static str, &'static str)> {
+    PLACES_MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        m.insert("region", (r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}", "a region name like us-east-1"));
+        m.insert("resource", (r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", "a resource name like my-resource"));
+        m.insert("project", (r"[a-z][a-z0-9-]{4,28}[a-z0-9]", "a Google Cloud project ID like my-project"));
+        m
+    })
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionInfo {
@@ -53,6 +113,119 @@ pub fn save_setting(key: &str, value: Value) -> Result<()> {
     let mut data = read_settings()?;
     data[key] = value;
     write_settings(&data)
+}
+
+/// The settings, or {} when the file cannot be used.
+pub fn load_settings() -> Value {
+    read_settings().unwrap_or(json!({}))
+}
+
+/// Serialize config.json read-modify-write across concurrent access (within-process lock).
+pub fn _settings_lock() -> impl FnOnce() {
+    let _guard = SETTINGS_MUTEX.lock().unwrap();
+    move || drop(_guard)
+}
+
+/// Keep the active profile in step with older CLI and Advanced settings writers.
+pub fn sync_connection(data: &mut Value) {
+    if let Some(obj) = data.as_object_mut() {
+        let cid = obj.get("active_connection").and_then(Value::as_str).map(String::from);
+        let profile_exists = obj.get("connections")
+            .and_then(Value::as_object)
+            .and_then(|p| p.get(cid.as_deref().unwrap_or("")))
+            .and_then(Value::as_object)
+            .is_some();
+        if let Some(cid) = cid {
+            if profile_exists {
+                let mut config = serde_json::Map::new();
+                for key in CONNECTION_SETTINGS {
+                    if let Some(v) = obj.get(key) {
+                        config.insert(key.to_string(), v.clone());
+                    }
+                }
+                if !config.is_empty() {
+                    if let Some(profiles_mut) = obj.get_mut("connections").and_then(Value::as_object_mut) {
+                        if let Some(p) = profiles_mut.get_mut(&cid) {
+                            if let Some(pc) = p.as_object_mut() {
+                                pc.insert("config".to_string(), Value::Object(config));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What *service*'s address leaves open, each with the value offered first.
+pub fn service_places(service: &str) -> HashMap<String, String> {
+    let mut places = HashMap::new();
+    if let Some(preset) = services().get(service) {
+        let api_base = preset.get("api_base").and_then(Value::as_str).unwrap_or("");
+        for place in api_base.split('{').skip(1) {
+            if let Some(end) = place.find('}') {
+                let name = &place[..end];
+                let value = match name {
+                    "region" => std::env::var("AWS_REGION")
+                        .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                        .unwrap_or_default(),
+                    "project" => std::env::var("GOOGLE_CLOUD_PROJECT")
+                        .or_else(|_| std::env::var("CLOUDSDK_CORE_PROJECT"))
+                        .or_else(|_| std::env::var("GCLOUD_PROJECT"))
+                        .unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let preset_value = preset.get(name).and_then(Value::as_str).unwrap_or("");
+                places.insert(name.to_string(), if value.is_empty() { preset_value.to_string() } else { value });
+            }
+        }
+    }
+    places
+}
+
+/// What a key service sets besides its provider: its address, the variable its key is saved under and its model.
+pub fn service_settings(service: &str) -> Value {
+    if let Some(preset) = services().get(service) {
+        let api_base = preset.get("api_base").and_then(Value::as_str).unwrap_or("");
+        if api_base.is_empty() {
+            return json!({});
+        }
+        let mut base = api_base.to_string();
+        let places = service_places(service);
+        for (place, value) in &places {
+            base = base.replace(&format!("{{{place}}}"), value);
+        }
+        let mut out = serde_json::Map::new();
+        out.insert("api_base".to_string(), json!(base));
+        for k in ["api_key_env", "model", "auth"] {
+            if let Some(v) = preset.get(k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        return Value::Object(out);
+    }
+    json!({})
+}
+
+/// The preset an address belongs to, in whichever region it names; None for an address of the person's own.
+pub fn service_of(provider: &str, api_base: &str) -> Option<&'static str> {
+    let base = api_base.trim_end_matches('/');
+    for (name, spec) in services().iter() {
+        let prov = spec.get("provider").and_then(Value::as_str).unwrap_or("");
+        if prov != provider {
+            continue;
+        }
+        let own = spec.get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| provider::get(prov).api_base)
+            .trim_end_matches('/');
+        // Simple prefix match: api_base starts with the service's base up to the first {place}
+        let prefix = own.split('{').next().unwrap_or(own);
+        if base.starts_with(prefix) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 pub fn new_session(cwd: &Path) -> Result<PathBuf> {
