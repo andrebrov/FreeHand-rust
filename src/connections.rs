@@ -5,6 +5,7 @@ use crate::session;
 use crate::workbench::require;
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
+use std::path::Path;
 use uuid::Uuid;
 
 /// Extract the connection-profile fields from flat settings.
@@ -687,6 +688,79 @@ pub fn mutate(request: &Value) -> Result<Value> {
     Ok(json!({"id": new_cid.unwrap_or_default(), "ok": true, "check_required": check_required}))
 }
 
+/// Classify a model-discovery failure for the workbench: only known
+/// categories and numeric status codes leave the server — third-party text
+/// can contain credentials.
+pub fn discovery_error(err: &crate::ui::ModelsError) -> (&'static str, String) {
+    use crate::ui::ModelsError;
+    match err {
+        ModelsError::Guidance(message) => ("credentials", message.clone()),
+        ModelsError::Credentials(_) => {
+            ("credentials", "Credentials are unavailable. Check the key variable or sign in again.".into())
+        }
+        ModelsError::Signin(_) => {
+            ("signin", "Could not refresh the sign-in. Check the network or sign in again.".into())
+        }
+        ModelsError::Timeout => ("timeout", "Connection check timed out. Try again later.".into()),
+        ModelsError::Http(401) => {
+            ("unauthorized", "Authentication failed (HTTP 401). Check the API key or sign in again.".into())
+        }
+        ModelsError::Http(403) => {
+            ("forbidden", "Access denied (HTTP 403). Check this credential's permissions.".into())
+        }
+        ModelsError::Http(status @ (404 | 405)) => (
+            "unsupported",
+            format!(
+                "Model list endpoint not found or unsupported (HTTP {}). Check the address; \
+                 a model ID can still be entered manually.",
+                status
+            ),
+        ),
+        ModelsError::Http(status @ (408 | 504)) => {
+            let _ = status;
+            ("timeout", "Connection check timed out. Try again later.".into())
+        }
+        ModelsError::Http(status) => {
+            ("http", format!("The service could not list models (HTTP {}). Try again later.", status))
+        }
+        ModelsError::Network(_) => (
+            "network",
+            "Could not reach the service. Check the address, network and TLS certificates.".into(),
+        ),
+        ModelsError::Other(_) => (
+            "unknown",
+            "Could not load models. This service may not support model discovery; \
+             a model ID can still be entered manually."
+                .into(),
+        ),
+    }
+}
+
+/// Discover the models a connection offers, with per-model metadata.
+pub fn models(request: &Value, cwd: &Path) -> Result<Value> {
+    let cid = request.get("id").and_then(|v| v.as_str()).unwrap_or("");
+    let cfg = picker_config(cid, cwd)?;
+    match crate::ui::list_models(&cfg) {
+        Ok(names) => {
+            let cache = session::models_cache();
+            let models_cache = cache.get("models").cloned().unwrap_or_else(|| json!({}));
+            let metadata: serde_json::Map<String, Value> = names
+                .iter()
+                .map(|name| (name.clone(), session::model_metadata(name, Some(&models_cache))))
+                .collect();
+            Ok(json!({
+                "models": names,
+                "current": cfg.get("model").cloned().unwrap_or(Value::Null),
+                "metadata": metadata,
+            }))
+        }
+        Err(err) => {
+            let (code, message) = discovery_error(&err);
+            bail!(crate::workbench::WorkbenchError::new(message, 502, format!("discovery_{}", code)));
+        }
+    }
+}
+
 /// The config a new session would get were *cid* active.
 pub fn picker_config(cid: &str, cwd: &std::path::Path) -> Result<Value> {
     let data = session::read_settings()?;
@@ -883,5 +957,22 @@ mod tests {
         assert_eq!(preset.get("id").and_then(Value::as_str), Some("openai"));
         assert_eq!(preset.get("name").and_then(Value::as_str), Some("OpenAI"));
         assert_eq!(preset.get("config").and_then(|c| c.get("auth")).and_then(Value::as_str), Some("api_key"));
+    }
+
+    #[test]
+    fn discovery_error_classifies() {
+        use crate::ui::ModelsError;
+        assert_eq!(discovery_error(&ModelsError::Guidance("set the key".into())).0, "credentials");
+        assert_eq!(discovery_error(&ModelsError::Http(401)).0, "unauthorized");
+        assert_eq!(discovery_error(&ModelsError::Http(403)).0, "forbidden");
+        assert_eq!(discovery_error(&ModelsError::Http(404)).0, "unsupported");
+        assert_eq!(discovery_error(&ModelsError::Http(504)).0, "timeout");
+        assert_eq!(discovery_error(&ModelsError::Http(500)).0, "http");
+        assert_eq!(discovery_error(&ModelsError::Timeout).0, "timeout");
+        assert_eq!(discovery_error(&ModelsError::Network("dns".into())).0, "network");
+        assert_eq!(discovery_error(&ModelsError::Signin("x".into())).0, "signin");
+        assert_eq!(discovery_error(&ModelsError::Other("x".into())).0, "unknown");
+        // third-party text never leaks
+        assert!(!discovery_error(&ModelsError::Network("Bearer secret".into())).1.contains("secret"));
     }
 }

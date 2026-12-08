@@ -1092,6 +1092,562 @@ fn hot_str(p: &serde_json::Value) -> String {
     if is_dark(p) { WHITE.to_string() } else { pal_get(p, "text") }
 }
 
+// ---- ui.py tail helpers: checkpoints, model discovery, code blocks, session rows ----
+
+fn truthy(v: &serde_json::Value) -> bool {
+    match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_f64().map(|f| f != 0.0).unwrap_or(false),
+        serde_json::Value::String(s) => !s.is_empty(),
+        serde_json::Value::Array(a) => !a.is_empty(),
+        serde_json::Value::Object(o) => !o.is_empty(),
+    }
+}
+
+/// Python `str(value)` for the scalar values configs carry.
+fn py_str(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "None".to_string(),
+        serde_json::Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => s.clone(),
+        other => dumps_value(other),
+    }
+}
+
+fn cfg_or(cfg: &serde_json::Value, key: &str, default: &str) -> String {
+    cfg.get(key).filter(|v| truthy(v)).map(py_str).unwrap_or_else(|| default.to_string())
+}
+
+fn cfg_str(cfg: &serde_json::Value, key: &str) -> String {
+    cfg.get(key).filter(|v| truthy(v)).map(py_str).unwrap_or_default()
+}
+
+fn env_key(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    std::env::var(name).ok().filter(|s| !s.is_empty())
+}
+
+fn py_json_string(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x80 => out.push(c),
+            c if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => {
+                let n = c as u32 - 0x10000;
+                out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xd800 + (n >> 10), 0xdc00 + (n & 0x3ff)));
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// `json.dumps(value, sort_keys=True)` with the default separators and
+/// `ensure_ascii`, as upstream keys its caches.
+fn dumps_value(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Null => "null".into(),
+        serde_json::Value::Bool(b) => if *b { "true" } else { "false" }.into(),
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => py_json_string(s),
+        serde_json::Value::Array(a) => {
+            format!("[{}]", a.iter().map(dumps_value).collect::<Vec<_>>().join(", "))
+        }
+        serde_json::Value::Object(o) => {
+            let mut keys: Vec<&String> = o.keys().collect();
+            keys.sort();
+            let parts: Vec<String> = keys.iter().map(|k| format!("{}: {}", py_json_string(k), dumps_value(&o[*k]))).collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+/// A checkpoint's label (the start of the message it was taken for), with …
+/// where it was cut: labels written before they were cut that way stopped at
+/// 80 characters, mid-word.
+pub fn label_text(entry: &serde_json::Value) -> String {
+    let label = entry.get("label").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+    if label.chars().count() >= 80 && !label.ends_with('…') {
+        format!("{}…", label)
+    } else {
+        label
+    }
+}
+
+pub fn urlparse_host(api_base: Option<&str>) -> String {
+    let s = api_base.unwrap_or("");
+    match url::Url::parse(s) {
+        Ok(u) if !u.authority().is_empty() => u.authority().to_string(),
+        _ => "the server".to_string(),
+    }
+}
+
+/// Whether the ChatGPT sign-in signs this config's calls. Only OpenAI's own
+/// address gets it, and not when the config names a key of its own
+/// (`--api-key-env`): a gateway or a local server set as api_base must never
+/// be sent the person's ChatGPT token. auth "chatgpt" asks for it outright.
+pub fn plan_signs(cfg: &serde_json::Value) -> bool {
+    if cfg_or(cfg, "provider", crate::provider::RESPONSES) != crate::provider::RESPONSES {
+        return false;
+    }
+    let mode = cfg_or(cfg, "auth", "auto");
+    if mode != "auto" {
+        return mode == "chatgpt";
+    }
+    let default = crate::provider::get(crate::provider::RESPONSES);
+    let base = cfg_or(cfg, "api_base", default.api_base);
+    if base.trim_end_matches('/') != default.api_base.trim_end_matches('/') {
+        return false;
+    }
+    if let Some(env_v) = cfg.get("api_key_env").filter(|v| truthy(v)) {
+        let env = py_str(env_v);
+        if env != default.api_key_env && env_key(&env).is_some() {
+            return false;
+        }
+    }
+    crate::auth::read_store().has_login()
+}
+
+// A gateway's model list takes seconds to fetch, and a picker that waits for
+// it feels broken: what was fetched is kept for the process (per service, not
+// per key value) and shown at once, and fetched again behind it when old.
+pub const MODELS_FRESH_S: f64 = 600.0;
+/// Off in tests: a fetch nobody asked for would reach fake servers.
+pub static WARM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_warm(on: bool) {
+    WARM.store(on, std::sync::atomic::Ordering::SeqCst);
+}
+
+static MODELS_SEEN: Lazy<std::sync::Mutex<std::collections::HashMap<Vec<String>, (f64, Vec<String>)>>> =
+    Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static MODELS_WARMING: Lazy<std::sync::Mutex<std::collections::HashSet<Vec<String>>>> =
+    Lazy::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+pub fn models_key(cfg: &serde_json::Value) -> Vec<String> {
+    if let Some(gw) = cfg.get("gateway").filter(|v| truthy(v)) {
+        return vec![
+            "gateway".into(),
+            cfg_str(gw, "api_base"),
+            cfg_str(gw, "api_key_env"),
+            dumps_value(gw),
+        ];
+    }
+    vec![
+        cfg_or(cfg, "provider", "openai-responses"),
+        cfg_str(cfg, "api_base"),
+        cfg_str(cfg, "api_key_env"),
+        cfg_or(cfg, "auth", "auto"),
+    ]
+}
+
+pub fn models_scope(cfg: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    let connection_id = cfg
+        .get("connection_id")
+        .filter(|v| truthy(v))
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!("current"));
+    let identity = serde_json::json!([connection_id, models_key(cfg)]);
+    let digest = Sha256::digest(dumps_value(&identity).as_bytes());
+    digest.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// How a model list fetch failed, classified for `connections::discovery_error`.
+#[derive(Debug, thiserror::Error)]
+pub enum ModelsError {
+    /// FreeHand's own advice (`connections.DiscoveryGuidance` upstream).
+    #[error("{0}")]
+    Guidance(String),
+    /// No usable credential / not signed in.
+    #[error("{0}")]
+    Credentials(String),
+    /// The sign-in could not be refreshed.
+    #[error("{0}")]
+    Signin(String),
+    #[error("HTTP {0}")]
+    Http(u16),
+    #[error("timed out")]
+    Timeout,
+    #[error("{0}")]
+    Network(String),
+    #[error("{0}")]
+    Other(String),
+}
+
+fn http_get_json(
+    url: &str,
+    token: Option<&str>,
+    timeout_s: f64,
+    anthropic_key: Option<&str>,
+) -> Result<serde_json::Value, ModelsError> {
+    let builder = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs_f64(timeout_s.max(0.0)));
+    let client = builder.build().map_err(|e| ModelsError::Other(e.to_string()))?;
+    let mut req = client.get(url).header("Accept", "application/json");
+    if let Some(t) = token.filter(|t| !t.is_empty()) {
+        req = req.header("Authorization", format!("Bearer {}", t));
+    }
+    if let Some(k) = anthropic_key {
+        req = req.header("x-api-key", k).header("anthropic-version", "2023-06-01");
+    }
+    let resp = req.send().map_err(|e| {
+        if e.is_timeout() {
+            ModelsError::Timeout
+        } else if e.is_connect() {
+            ModelsError::Network(e.to_string())
+        } else {
+            ModelsError::Other(e.to_string())
+        }
+    })?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(ModelsError::Http(status.as_u16()));
+    }
+    resp.json().map_err(|e| ModelsError::Other(e.to_string()))
+}
+
+/// `auth.list_models`: plan sign-in returns `{"models": [...]}` with slug,
+/// display_name and visibility (show only "list"); an API key returns the
+/// standard `{"data": [{"id": ...}]}`.
+fn slugs_from_models_data(data: &serde_json::Value) -> Vec<String> {
+    if let Some(models) = data.get("models").and_then(|v| v.as_array()) {
+        return models
+            .iter()
+            .filter(|m| m.get("visibility").and_then(|v| v.as_str()).unwrap_or("list") == "list")
+            .filter_map(|m| m.get("slug").and_then(|v| v.as_str()))
+            .filter(|s| truthy(&serde_json::json!(s)))
+            .map(|s| s.to_string())
+            .collect();
+    }
+    data.get("data")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn chatgpt_access_token() -> Result<String, ModelsError> {
+    let mut cfg = crate::config::Config::default();
+    cfg.auth = "chatgpt".into();
+    cfg.api_key_env = None;
+    match crate::auth::credentials(&cfg) {
+        Ok((Some(token), _)) => Ok(token),
+        Ok((None, _)) => Err(ModelsError::Credentials(
+            "not signed in with ChatGPT; run `freehand login`".into(),
+        )),
+        Err(e) => Err(ModelsError::Signin(e.to_string())),
+    }
+}
+
+/// The models a session with this config can switch to, fetched now.
+/// (Upstream `_fetch_models`; the Copilot bridge and the `models.json`
+/// cache side-effect of `session.refresh_models` are not ported yet.)
+pub fn fetch_models(cfg: &serde_json::Value) -> Result<Vec<String>, ModelsError> {
+    let provider_name = cfg_or(cfg, "provider", "openai-responses");
+    if provider_name == crate::provider::COPILOT {
+        return Err(ModelsError::Guidance(
+            "GitHub Copilot model discovery is not available yet; enter a model ID manually.".into(),
+        ));
+    }
+    if let Some(gw) = cfg.get("gateway").filter(|v| truthy(v)) {
+        let key = env_key(&cfg_str(gw, "api_key_env"));
+        let base = cfg_str(gw, "api_base");
+        let data = http_get_json(&format!("{}/models", base.trim_end_matches('/')), key.as_deref(), 5.0, None)?;
+        return Ok(slugs_from_models_data(&data));
+    }
+    if cfg_or(cfg, "auth", "") == "google" {
+        // Vertex AI lists no models for its Chat or Claude routes
+        return Err(ModelsError::Guidance(
+            crate::auth::google_problem().unwrap_or_else(|| {
+                "Vertex AI does not list its models here; enter a model ID, like \
+                 google/gemini-4-neon or claude-opus-5-5."
+                    .into()
+            }),
+        ));
+    }
+    let responses = crate::provider::get(crate::provider::RESPONSES);
+    let official = cfg_str(cfg, "api_base").trim_end_matches('/').to_string()
+        == responses.api_base.trim_end_matches('/').to_string();
+    if provider_name == "openai-responses" && official && plan_signs(cfg) {
+        // Not shortened: the server rotates the refresh token before it
+        // answers, so a refresh cut off at 5 s leaves a retired token behind
+        // and the next refresh signs the person out. (Timeout is upstream's 5.)
+        let token = chatgpt_access_token()?;
+        let base = cfg_str(cfg, "api_base");
+        let data = http_get_json(&format!("{}/models", base.trim_end_matches('/')), Some(&token), 5.0, None)?;
+        return Ok(slugs_from_models_data(&data));
+    }
+    let auth_mode = cfg_or(cfg, "auth", "auto");
+    let key = if auth_mode == "none" {
+        None
+    } else {
+        env_key(&cfg_str(cfg, "api_key_env"))
+    };
+    let api_base = {
+        let b = cfg_str(cfg, "api_base");
+        if b.is_empty() {
+            crate::provider::get(&provider_name).api_base.to_string()
+        } else {
+            b
+        }
+    };
+    if provider_name == "anthropic" {
+        let key = match key {
+            Some(k) => k,
+            None => {
+                let env_name = cfg.get("api_key_env").filter(|v| truthy(v)).map(py_str).unwrap_or_else(|| "None".into());
+                return Err(ModelsError::Guidance(format!(
+                    "No Anthropic API key: `freehand login anthropic` saves one (or set ${}).",
+                    env_name
+                )));
+            }
+        };
+        let data = http_get_json(
+            &format!("{}/models", api_base.trim_end_matches('/')),
+            None,
+            5.0,
+            Some(&key),
+        )?;
+        return Ok(data
+            .get("data")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| m.get("id").and_then(|v| v.as_str()))
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default());
+    }
+    let can_list = key.is_some() || provider_name == "openai-chat" || auth_mode == "none";
+    if can_list {
+        let data = http_get_json(
+            &format!("{}/models", api_base.trim_end_matches('/')),
+            key.as_deref(),
+            5.0,
+            None,
+        )?;
+        Ok(slugs_from_models_data(&data))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// The models a session with this config can switch to, fetched now (and kept
+/// for `models_now`).
+pub fn list_models(cfg: &serde_json::Value) -> Result<Vec<String>, ModelsError> {
+    let got = fetch_models(cfg)?;
+    MODELS_SEEN.lock().unwrap().insert(models_key(cfg), (now_secs(), got.clone()));
+    Ok(got)
+}
+
+/// The list at once when it was fetched before (fetched again in the
+/// background when old), else fetched now.
+pub fn models_now(cfg: &serde_json::Value) -> Result<Vec<String>, ModelsError> {
+    let hit = MODELS_SEEN.lock().unwrap().get(&models_key(cfg)).map(|(_, v)| v.clone());
+    match hit {
+        None => list_models(cfg),
+        Some(models) => {
+            warm_models(cfg);
+            Ok(models)
+        }
+    }
+}
+
+/// Fetch the list in the background unless it is fresh or on its way, so a
+/// picker opens without waiting.
+pub fn warm_models(cfg: &serde_json::Value) {
+    warm_models_owned(cfg.clone());
+}
+
+fn warm_models_owned(cfg: serde_json::Value) {
+    let key = models_key(&cfg);
+    {
+        let seen = MODELS_SEEN.lock().unwrap();
+        let mut warming = MODELS_WARMING.lock().unwrap();
+        let fresh = seen.get(&key).map(|(at, _)| now_secs() - *at < MODELS_FRESH_S).unwrap_or(false);
+        if !WARM.load(std::sync::atomic::Ordering::SeqCst) || warming.contains(&key) || fresh {
+            return;
+        }
+        warming.insert(key.clone());
+    }
+    let _ = std::thread::Builder::new().name("freehand-models".into()).spawn(move || {
+        let _ = list_models(&cfg); // no key, no network: the picker says so when opened
+        MODELS_WARMING.lock().unwrap().remove(&key);
+    });
+}
+
+/// The models a picker offers: the connection's saved list when it has one,
+/// else discovery now.
+pub fn offered_models(cfg: &serde_json::Value) -> Result<Vec<String>, ModelsError> {
+    match crate::connections::saved_models(cfg) {
+        Some(saved) => Ok(saved),
+        None => models_now(cfg),
+    }
+}
+
+/// A model list for the browser (the connection's saved list when it has one),
+/// with the reasoning efforts each listed model takes at this service.
+pub fn models_reply(cfg: &serde_json::Value) -> Result<serde_json::Value, ModelsError> {
+    let models = offered_models(cfg)?;
+    let efforts: serde_json::Map<String, serde_json::Value> = models
+        .iter()
+        .map(|name| (name.clone(), serde_json::Value::Array(
+            crate::session::model_efforts(cfg, Some(name))
+                .into_iter()
+                .map(serde_json::Value::String)
+                .collect(),
+        )))
+        .collect();
+    Ok(serde_json::json!({
+        "models": models,
+        "current": cfg.get("model").cloned().unwrap_or(serde_json::Value::Null),
+        "models_scope": models_scope(cfg),
+        "efforts": efforts,
+    }))
+}
+
+/// How a level is called: "none" is thinking off, and a model that only turns
+/// thinking on or off has on/off.
+pub fn effort_label(effort: &str, offered: &[String]) -> String {
+    if effort == "none" {
+        "off".into()
+    } else if offered == ["none".to_string(), "high".to_string()] && effort == "high" {
+        "on".into()
+    } else {
+        effort.to_string()
+    }
+}
+
+pub fn efforts_text(offered: &[String]) -> String {
+    let names: Vec<String> = offered.iter().map(|e| effort_label(e, offered)).collect();
+    match names.len() {
+        0 => String::new(),
+        1 => names[0].clone(),
+        _ => format!("{} or {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+    }
+}
+
+/// The fenced code blocks of a reply, as (language, code).
+pub fn code_blocks(text: &str) -> Vec<(String, String)> {
+    let lines: Vec<(usize, &str)> = {
+        let mut v = Vec::new();
+        let mut start = 0;
+        for part in text.split_inclusive('\n') {
+            v.push((start, part.trim_end_matches('\n')));
+            start += part.len();
+        }
+        if text.is_empty() || text.ends_with('\n') {
+            v.push((start, ""));
+        }
+        v
+    };
+    // (fence length 3 chars, language) when a line opens a block, else None
+    let opening = |line: &str| -> Option<(&'static str, String)> {
+        let spaces = line.len() - line.trim_start_matches(' ').len();
+        if spaces > 3 {
+            return None;
+        }
+        let rest = &line[spaces..];
+        let fence = if rest.starts_with("```") {
+            "```"
+        } else if rest.starts_with("~~~") {
+            "~~~"
+        } else {
+            return None;
+        };
+        let after = rest[3..].trim_start_matches([' ', '\t']);
+        if after.contains('`') {
+            return None;
+        }
+        Some((fence, after.trim().to_string()))
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let (fence, lang) = match opening(lines[i].1) {
+            Some(x) => x,
+            None => {
+                i += 1;
+                continue;
+            }
+        };
+        let content_start = lines[i].0 + lines[i].1.len() + 1; // past the newline
+        let mut j = i + 1;
+        let mut closed = false;
+        while j < lines.len() {
+            let line = lines[j].1;
+            let spaces = line.len() - line.trim_start_matches(' ').len();
+            if spaces <= 3 {
+                let rest = &line[spaces..];
+                if let Some(after) = rest.strip_prefix(fence) {
+                    if after.trim_matches([' ', '\t']).is_empty() {
+                        let code = &text[content_start..lines[j].0];
+                        out.push((lang.clone(), code.trim_end_matches('\n').to_string()));
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+            j += 1;
+        }
+        i = if closed { j + 1 } else { i + 1 };
+    }
+    out
+}
+
+/// Picker rows for *found* sessions: (title, byline).
+pub fn session_rows(found: &[serde_json::Value], folders: bool) -> Vec<(String, String)> {
+    let mut rows = Vec::new();
+    for s in found {
+        let m = s.get("meta").filter(|v| truthy(v)).cloned().unwrap_or_else(|| serde_json::json!({}));
+        let mut cost = String::new();
+        let cost_known = m.get("cost_known").map(truthy).unwrap_or(true);
+        let usd = m.get("cost_usd").filter(|v| truthy(v)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if cost_known && usd >= 0.01 {
+            let approx = if m.get("auth").and_then(|v| v.as_str()) == Some("chatgpt") { "≈" } else { "" };
+            cost = format!(" · {}${:.2}", approx, usd);
+        }
+        let turns = s.get("turns").and_then(|v| v.as_i64()).unwrap_or(0);
+        let calls = format!("{} call{}", turns, if turns != 1 { "s" } else { "" });
+        let title_raw = s.get("title").filter(|v| truthy(v)).map(py_str).unwrap_or_default();
+        let title = if title_raw.is_empty() { "(no title)".to_string() } else { title_raw };
+        let updated = s.get("updated").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        if folders {
+            let cwd = s.get("cwd").filter(|v| truthy(v)).map(py_str).unwrap_or_else(|| "?".into());
+            let mut where_ = short_path(Path::new(&cwd));
+            if where_.chars().count() > 40 {
+                let tail: String = where_.chars().skip(where_.chars().count() - 39).collect();
+                where_ = format!("…{}", tail);
+            }
+            rows.push((fit(&title, 44), format!("{} · {} · {}{}", where_, ago(updated), calls, cost)));
+        } else {
+            rows.push((title, format!("{} · {}{}", ago(updated), calls, cost)));
+        }
+    }
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1296,5 +1852,123 @@ mod tests {
         // completed slam: clock past TOTAL
         let late = stage(&s, 80, &p, (20, 24), Some(1000.0 + TOTAL / FPS + 1.0), "line");
         assert_eq!(late.len(), STAGE_ROWS);
+    }
+
+    #[test]
+    fn test_label_text_cut_at_80() {
+        let long = "x".repeat(80);
+        let entry = serde_json::json!({"label": long});
+        assert_eq!(label_text(&entry).chars().count(), 81);
+        assert!(label_text(&entry).ends_with('…'));
+        let done = serde_json::json!({"label": format!("{}…", "x".repeat(79))});
+        assert_eq!(label_text(&done).chars().count(), 80);
+        assert_eq!(label_text(&serde_json::json!({})), "");
+    }
+
+    #[test]
+    fn test_urlparse_host() {
+        assert_eq!(urlparse_host(Some("https://api.openai.com/v1")), "api.openai.com");
+        assert_eq!(urlparse_host(Some("http://localhost:11434/v1")), "localhost:11434");
+        assert_eq!(urlparse_host(Some("")), "the server");
+        assert_eq!(urlparse_host(None), "the server");
+        assert_eq!(urlparse_host(Some("not a url")), "the server");
+    }
+
+    #[test]
+    fn test_models_key_and_scope() {
+        let cfg = serde_json::json!({"provider": "anthropic", "api_base": "https://api.anthropic.com"});
+        assert_eq!(
+            models_key(&cfg),
+            vec!["anthropic".to_string(), "https://api.anthropic.com".to_string(), "".to_string(), "auto".to_string()]
+        );
+        let scope1 = models_scope(&cfg);
+        assert_eq!(scope1.len(), 64);
+        assert_eq!(scope1, models_scope(&cfg));
+        let other = serde_json::json!({"provider": "openai-chat"});
+        assert_ne!(scope1, models_scope(&other));
+        let gw = serde_json::json!({"gateway": {"api_base": "https://gw.example/v1", "api_key_env": "GW_KEY"}});
+        let key = models_key(&gw);
+        assert_eq!(key[0], "gateway");
+        assert_eq!(key[1], "https://gw.example/v1");
+        assert!(key[3].contains("\"api_base\": \"https://gw.example/v1\""));
+    }
+
+    #[test]
+    fn test_effort_labels() {
+        assert_eq!(effort_label("none", &["none".into(), "high".into()]), "off");
+        assert_eq!(effort_label("high", &["none".into(), "high".into()]), "on");
+        assert_eq!(effort_label("low", &["low".into()]), "low");
+        assert_eq!(efforts_text(&["low".into()]), "low");
+        assert_eq!(efforts_text(&["low".into(), "high".into()]), "low or high");
+        assert_eq!(
+            efforts_text(&["none".into(), "high".into()]),
+            "off or on"
+        );
+    }
+
+    #[test]
+    fn test_code_blocks() {
+        let text = "before\n```rust\nlet x = 1;\n```\nmiddle\n~~~\nplain\n~~~\nafter\n";
+        assert_eq!(
+            code_blocks(text),
+            vec![("rust".to_string(), "let x = 1;".to_string()), ("".to_string(), "plain".to_string())]
+        );
+        // unclosed fence yields nothing; 4-space indent is not a fence
+        assert_eq!(code_blocks("```rust\nnever closed\n"), Vec::<(String, String)>::new());
+        assert_eq!(code_blocks("    ```rust\nx\n    ```\n"), Vec::<(String, String)>::new());
+        // backtick fence's language cannot contain a backtick
+        assert_eq!(code_blocks("```ru`st\nx\n```\n"), Vec::<(String, String)>::new());
+    }
+
+    #[test]
+    fn test_session_rows() {
+        let found = vec![serde_json::json!({
+            "meta": {"cost_usd": 1.234, "auth": "chatgpt"},
+            "turns": 3, "title": "Hello", "updated": 0.0,
+        })];
+        let rows = session_rows(&found, false);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "Hello");
+        assert!(rows[0].1.contains("3 calls · ≈$1.23"), "{}", rows[0].1);
+        let bare = vec![serde_json::json!({"meta": {"cost_usd": 0.001}, "turns": 1, "title": "", "updated": 0.0})];
+        let rows = session_rows(&bare, false);
+        assert_eq!(rows[0].0, "(no title)");
+        assert!(rows[0].1.contains("1 call ·") || rows[0].1.ends_with("1 call"), "{}", rows[0].1);
+        assert!(!rows[0].1.contains('$'));
+    }
+
+    #[test]
+    fn test_plan_signs_gates() {
+        // non-responses provider never signs
+        assert!(!plan_signs(&serde_json::json!({"provider": "anthropic", "auth": "chatgpt"})));
+        // explicit auth mode: chatgpt asks outright (provider responses)
+        assert!(plan_signs(&serde_json::json!({"provider": "openai-responses", "auth": "chatgpt"})));
+        assert!(!plan_signs(&serde_json::json!({"provider": "openai-responses", "auth": "api_key"})));
+        // auto mode off the official address: never
+        assert!(!plan_signs(&serde_json::json!({
+            "provider": "openai-responses", "auth": "auto", "api_base": "http://localhost:11434/v1"
+        })));
+    }
+
+    #[test]
+    fn test_fetch_models_no_key_paths() {
+        // anthropic without a key: guidance, no network
+        std::env::remove_var("UI_TEST_ANTHROPIC_KEY_XYZ");
+        let cfg = serde_json::json!({
+            "provider": "anthropic", "api_base": "https://api.anthropic.com",
+            "api_key_env": "UI_TEST_ANTHROPIC_KEY_XYZ",
+        });
+        let err = fetch_models(&cfg).unwrap_err();
+        assert!(matches!(err, ModelsError::Guidance(ref m) if m.contains("UI_TEST_ANTHROPIC_KEY_XYZ")), "{err:?}");
+        // unknown provider without key and not listable: empty, no network.
+        // (openai-responses at a custom base, auth auto, no key env set)
+        let cfg2 = serde_json::json!({
+            "provider": "openai-responses", "api_base": "http://localhost:9/v1",
+            "api_key_env": "UI_TEST_ANTHROPIC_KEY_XYZ", "auth": "auto",
+        });
+        assert_eq!(fetch_models(&cfg2).unwrap(), Vec::<String>::new());
+        // google auth: guidance
+        let cfg3 = serde_json::json!({"provider": "openai-chat", "auth": "google"});
+        assert!(matches!(fetch_models(&cfg3).unwrap_err(), ModelsError::Guidance(_)));
     }
 }
