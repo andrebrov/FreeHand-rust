@@ -8,6 +8,7 @@ pub mod pricing;
 pub mod provider;
 pub mod session;
 pub mod tools;
+pub mod tui;
 pub mod util;
 pub mod workbench;
 pub mod ui;
