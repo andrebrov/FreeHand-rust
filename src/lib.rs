@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod auth;
 pub mod config;
+pub mod modelmetadata;
 pub mod mcp;
 pub mod pricing;
 pub mod provider;
