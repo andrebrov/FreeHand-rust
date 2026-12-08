@@ -81,6 +81,48 @@ pub fn expand(value: &str) -> String {
     out
 }
 
+/// Upstream: `value = str if spec.get("_literal") else expand` — ACP-supplied specs keep
+/// `${...}` text literal instead of expanding it from the environment.
+pub fn is_literal(spec: &Value) -> bool {
+    match spec.get("_literal") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Null) => false,
+        Some(v) => !(v.as_str() == Some("") || v.as_array().is_some_and(|a| a.is_empty())),
+        None => false,
+    }
+}
+
+/// One JSON-line request/response over a Unix socket (upstream `_sock_call`). The reply's
+/// `error` field, when present, becomes the error message; callers that must not leak server
+/// text sanitize it themselves (acp_mcp::Remote does).
+#[cfg(unix)]
+pub fn sock_call(sock_path: &std::path::Path, payload: &Value, timeout: f64) -> Result<Value> {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    let timeout = if timeout.is_finite() && timeout > 0.0 { timeout } else { 120.0 };
+    let dur = Duration::from_secs_f64(timeout);
+    let mut stream = UnixStream::connect(sock_path)
+        .map_err(|e| McpError::Other { msg: format!("could not reach the MCP socket ({e})") })?;
+    stream.set_read_timeout(Some(dur)).ok();
+    stream.set_write_timeout(Some(dur)).ok();
+    let mut line = serde_json::to_vec(payload)?;
+    line.push(b'\n');
+    stream.write_all(&line).map_err(|e| McpError::Other { msg: format!("could not write to the MCP socket ({e})") })?;
+    stream.shutdown(std::net::Shutdown::Write).ok();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).map_err(|e| McpError::Other { msg: format!("could not read from the MCP socket ({e})") })?;
+    let raw = raw.trim();
+    if raw.is_empty() {
+        bail!(McpError::Other { msg: "the persistent MCP proxy closed without answering".to_string() });
+    }
+    let data: Value = serde_json::from_str(raw)?;
+    match data.get("error") {
+        Some(Value::String(s)) if !s.is_empty() => bail!(McpError::Other { msg: s.clone() }),
+        Some(v) if !v.is_null() => bail!(McpError::Other { msg: v.to_string() }),
+        _ => Ok(data),
+    }
+}
+
 pub fn servers(settings: &Value) -> Vec<(String, Value)> {
     let mut out = Vec::new();
     if let Some(found) = settings.get("mcp_servers").and_then(Value::as_object) {
@@ -226,12 +268,16 @@ impl StdioSession {
             .and_then(Value::as_array)
             .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let literal = is_literal(spec);
         let env: Vec<(String, String)> = spec
             .get("env")
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(|obj| obj.iter())
-            .map(|(k, v)| (k.clone(), expand(v.as_str().unwrap_or(""))))
+            .map(|(k, v)| {
+                let raw = v.as_str().unwrap_or("");
+                (k.clone(), if literal { raw.to_string() } else { expand(raw) })
+            })
             .collect();
         let mut cmd = Command::new(command);
         cmd.args(&args)
@@ -347,12 +393,16 @@ struct HttpSession {
 impl HttpSession {
     fn new(spec: &Value) -> Result<Self> {
         let url = spec.get("url").and_then(Value::as_str).ok_or_else(|| McpError::Other { msg: "mcp server spec has no url".into() })?;
+        let literal = is_literal(spec);
         let headers: Vec<(String, String)> = spec
             .get("headers")
             .and_then(Value::as_object)
             .into_iter()
             .flat_map(|obj| obj.iter())
-            .map(|(k, v)| (k.clone(), expand(v.as_str().unwrap_or(""))))
+            .map(|(k, v)| {
+                let raw = v.as_str().unwrap_or("");
+                (k.clone(), if literal { raw.to_string() } else { expand(raw) })
+            })
             .collect();
         let client = reqwest::blocking::Client::builder()
             .timeout(Duration::from_secs_f64(TIMEOUT_S))
