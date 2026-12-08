@@ -9,6 +9,7 @@ pub mod pricing;
 pub mod provider;
 pub mod session;
 pub mod stats;
+pub mod suggestions;
 pub mod snapshots;
 pub mod style;
 pub mod tools;

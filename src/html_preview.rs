@@ -133,6 +133,8 @@ fn serve_loop(listener: TcpListener, state: Arc<Mutex<State>>, asset_max: Arc<At
     while !stop.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, _)) => {
+                // Accepted sockets can inherit O_NONBLOCK from the listener (macOS/BSD); handlers expect blocking I/O.
+                let _ = stream.set_nonblocking(false);
                 let state = Arc::clone(&state);
                 let asset_max = Arc::clone(&asset_max);
                 std::thread::spawn(move || handle_connection(stream, state, asset_max));
