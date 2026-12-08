@@ -17,7 +17,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `modelmetadata.py` | `src/modelmetadata.rs` | partial | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup(); reads bundled model-metadata.json when present |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
 | `meter.py` / pricing | `src/pricing.rs` | partial | cost(), estimate_cost(), Usage, pricing table |
-| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings |
+| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(); create()/new_config() not yet ported |
 | `terminals.py` | `src/tools.rs` | partial | bash tool, env filtering, validate_args |
 | `prompt.md` | `src/lib.rs` (PROMPT) | done | include_str!("../prompt.md") |
 | `__main__.py` | `src/main.rs` | partial | main entry point |
