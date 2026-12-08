@@ -3,6 +3,7 @@ pub mod auth;
 pub mod brand;
 pub mod config;
 pub mod daemon;
+pub mod gitflow;
 pub mod connections;
 pub mod modelmetadata;
 pub mod modelicons;

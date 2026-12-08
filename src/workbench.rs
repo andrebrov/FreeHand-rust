@@ -1,6 +1,10 @@
 use anyhow::{bail, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use url::Url;
 
 pub struct WorkbenchError {
@@ -42,6 +46,104 @@ pub fn require(condition: bool, message: impl Into<String>, status: u16) -> Resu
         bail!(WorkbenchError::new(message, status, "workbench"));
     }
     Ok(())
+}
+
+/// Run a command for the workbench: `GIT_*` is stripped from the environment (a caller's variables must not
+/// steer `git`), output is capped, and a failure surfaces the tail of stderr as a 409.
+pub fn run(cwd: &Path, args: &[String], timeout_s: u64) -> Result<String> {
+    // Files, not pipes: a child writing a lot to a pipe nobody drains yet would deadlock (see limits.rs).
+    let mut stdout_file = tempfile::NamedTempFile::new()
+        .map_err(|e| anyhow::Error::from(e))?;
+    let mut stderr_file = tempfile::NamedTempFile::new()
+        .map_err(|e| anyhow::Error::from(e))?;
+    let stdout_handle = stdout_file
+        .as_file()
+        .try_clone()
+        .map_err(anyhow::Error::from)?;
+    let stderr_handle = stderr_file
+        .as_file()
+        .try_clone()
+        .map_err(anyhow::Error::from)?;
+    let mut command = Command::new(&args[0]);
+    command
+        .args(&args[1..])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_handle))
+        .stderr(Stdio::from(stderr_handle))
+        .env_clear()
+        .envs(
+            std::env::vars_os()
+                .filter(|(k, _)| !k.to_string_lossy().starts_with("GIT_")),
+        )
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(_) => {
+            bail!(WorkbenchError::new(
+                format!("Could not start {}. Is it installed?", args[0]),
+                409,
+                "workbench",
+            ));
+        }
+    };
+    let start = Instant::now();
+    let timeout = Duration::from_secs(timeout_s);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(WorkbenchError::new(
+                        "The operation timed out. Check the terminal before trying it again.",
+                        409,
+                        "workbench",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(anyhow::Error::from(e)),
+        }
+    };
+    let read_from_start = |file: &mut tempfile::NamedTempFile| -> String {
+        let _ = file.flush();
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        text
+    };
+    let stdout = read_from_start(&mut stdout_file);
+    let stderr = read_from_start(&mut stderr_file);
+    if !status.success() {
+        let source = if !stderr.is_empty() {
+            stderr.as_str()
+        } else if !stdout.is_empty() {
+            stdout.as_str()
+        } else {
+            "The operation failed."
+        };
+        let tail: String = source.chars().skip(source.chars().count().saturating_sub(4000)).collect();
+        bail!(WorkbenchError::new(tail, 409, "workbench"));
+    }
+    Ok(stdout.chars().take(1_000_000).collect())
+}
+
+/// `git` as Freehand runs it itself: no fsmonitor command from a repository's own config, no credential prompt.
+pub const GIT: &[&str] = &["git", "-c", "core.fsmonitor=false", "-c", "credential.interactive=false"];
+
+pub fn git(cwd: &Path, args: &[&str], timeout_s: u64) -> Result<String> {
+    let mut full: Vec<String> = GIT.iter().map(|s| s.to_string()).collect();
+    full.extend(args.iter().map(|s| s.to_string()));
+    run(cwd, &full, timeout_s)
+}
+
+pub fn git_root(cwd: &Path) -> Result<PathBuf> {
+    let text = git(cwd, &["rev-parse", "--show-toplevel"], 20)?;
+    let path = PathBuf::from(text.trim());
+    Ok(path.canonicalize().unwrap_or(path))
 }
 
 pub fn endpoint(value: &Value) -> Result<String> {
@@ -258,4 +360,47 @@ pub fn validate_advanced(values: &BTreeMap<String, Value>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn test_env(name: &str) -> Option<OsString> {
+        std::env::var_os(name)
+    }
+
+    #[test]
+    fn run_captures_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = run(dir.path(), &["sh".to_string(), "-c".to_string(), "printf hi".to_string()], 20)
+            .unwrap();
+        assert_eq!(out, "hi");
+        assert!(test_env("PATH").is_some());
+    }
+
+    #[test]
+    fn run_failure_is_the_stderr_tail_with_409() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(
+            dir.path(),
+            &["sh".to_string(), "-c".to_string(), "printf oops >&2; exit 3".to_string()],
+            20,
+        )
+        .unwrap_err();
+        let text = format!("{err}");
+        assert!(text.contains("oops"), "unexpected error: {text}");
+        let wb = err.downcast_ref::<WorkbenchError>().unwrap();
+        assert_eq!(wb.status, 409);
+    }
+
+    #[test]
+    fn run_missing_program_and_timeout_are_409() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = run(dir.path(), &["freehand-no-such-program-xyz".to_string()], 20).unwrap_err();
+        assert!(format!("{err}").contains("Could not start freehand-no-such-program-xyz"));
+        let err = run(dir.path(), &["sleep".to_string(), "5".to_string()], 1).unwrap_err();
+        assert!(format!("{err}").contains("timed out"), "unexpected: {err}");
+    }
 }

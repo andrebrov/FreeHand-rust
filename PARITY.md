@@ -14,6 +14,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
 | `daemon.py` | `src/daemon.rs` | partial | state_path()/read_state() (+*_at home-rooted variants, truthy url/token required), build_id() (FREEHAND_WEB_BUILD override; executable hash for this build, build_id_at() is upstream's sorted-tree hash), call()/ping() (std-TCP HTTP, bearer auth, chunked decode, HTTP status vs transport errors), ensure()/ensure_with() (reuse same build, keep busy stale, replace idle stale incl. 409/refusal handling, log rotation at 5MB, spawn current_exe `web --daemon` in own session, 45s start wait with log tail), write_state_at()/clear_state_at() (0600 atomic state file from serve()); serve() itself deferred pending server.py — default ensure cannot complete until the `web` subcommand exists |
+| `gitflow.py` | `src/gitflow.rs` | done | web_url() (scp-like + https/ssh remotes), default_branch(), pull_request() via `gh pr view` with 60s cache (+pull_request_with runner seam, forget_pull_request()), main_worktree(), summary() (repo/branch/changes/upstream/ahead/behind/changed≤20/web/worktree/gh/branches/pr/quick), quick_action() table, commit_all()/push() (120s timeouts, message truncated to 10k chars), create_pr() (`gh pr create` with --base/--title/--body, else browser compare URL with both refs percent-encoded, safe=""), branch_name(), new_worktree() (check-ref-format, duplicate→409, base verified, ~/.freehand/worktrees/<repo>/, +new_worktree_at home seam), merge_back() (--no-ff into main folder branch, dirty/conflict refusal 409, abort on conflict); adds workbench::run()/git()/git_root() helpers (GIT_* env stripped, GIT_LITERAL_PATHSPECS=1, GIT_TERMINAL_PROMPT=0, 1M-char stdout cap, stderr tail as 409) |
 | `connections.py` | `src/connections.rs` | partial | ProviderInfo/get(), label(), identity(), materialize(), activate(), switch_provider(), credential(), saved_models(), clean_models, validate, service_preset, overview, mutate, picker_config(), models() (via ui::list_models + session metadata), discovery_error() implemented; DiscoveryGuidance equivalent is ui::ModelsError::Guidance |
 | `hooks.py` | `src/hooks.rs` | done | HookSpec, configured(), run_event() with file-based I/O and timeout polling, attach() wiring; pre_bash/post_bash hooks wired into agent::tool_bash |
 | `html_preview.py` | `src/html_preview.rs` | done | HTMLPreviews::url()/close() (lazy loopback listener, grant per root with 128-cap eviction), Host check (403) / non-GET (501), hidden-component/traversal/symlink-escape rejection (404), per-suffix TYPES map, 30MB cap (413), sandboxed CSP headers; std-TCP accept loop instead of ThreadingHTTPServer, asset_max overridable for tests |
@@ -49,13 +50,12 @@ Discovered by census of `src/freehand/`; port in size order, smallest first.
 | Upstream module | Lines | Status | Notes |
 |---|---|---|---|
 | `workbench_state.py` | 89 | missing | SQLite UI state (needs rusqlite or equivalent); KEYS allowlist, draft revision seqs, 48MB/96MB limits |
-| `gitflow.py` | 230 | missing | git workflow helpers (compare URLs etc.) |
 | `inputs.py` | 294 | missing | input handling |
 | `copilot_bridge.py` | 296 | missing | Copilot SDK bridge (referenced by ui models discovery) |
 | `export.py` | 375 | missing | transcript export |
 | `acp.py` | 444 | missing | Agent Client Protocol (listed above against provider.rs) |
 | `acp_mcp.py` | 329 | missing | ACP↔MCP bridge |
-| `workbench.py` | 774 | partial | HTTP workbench endpoints; `src/workbench.rs` covers WorkbenchError/require/endpoint/validate_advanced/ADVANCED only |
+| `workbench.py` | 774 | partial | HTTP workbench endpoints; `src/workbench.rs` covers WorkbenchError/require/run/git/git_root/endpoint/validate_advanced/ADVANCED only |
 | `control.py` | 1134 | missing | control plane |
 | `server.py` | 1244 | missing | HTTP server (listed above) |
 | `cli.py` remainder | — | partial | beyond current clap subcommands |
@@ -64,7 +64,7 @@ Discovered by census of `src/freehand/`; port in size order, smallest first.
 
 | Rust module | Status | Notes |
 |---|---|---|
-| `src/workbench.rs` | done | WorkbenchError, require, endpoint, validate_advanced, ADVANCED settings |
+| `src/workbench.rs` | partial | WorkbenchError, require, run, git, git_root, endpoint, validate_advanced, ADVANCED settings |
 | `src/modelmetadata.rs` | done | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup() |
 | `src/lib.rs` | done | Crate root, VERSION, PROMPT |
 | `src/util.rs` | done | now(), sha(), read/write_json, truncate_middle, estimate_tokens |
