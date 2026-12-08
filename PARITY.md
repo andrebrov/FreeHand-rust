@@ -15,12 +15,15 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
 | `connections.py` | `src/connections.rs` | partial | ProviderInfo/get(), label(), identity(), materialize(), activate(), switch_provider(), credential(), saved_models(), clean_models, validate, service_preset, overview, mutate, picker_config(), models() (via ui::list_models + session metadata), discovery_error() implemented; DiscoveryGuidance equivalent is ui::ModelsError::Guidance |
 | `hooks.py` | `src/hooks.rs` | done | HookSpec, configured(), run_event() with file-based I/O and timeout polling, attach() wiring; pre_bash/post_bash hooks wired into agent::tool_bash |
+| `html_preview.py` | `src/html_preview.rs` | done | HTMLPreviews::url()/close() (lazy loopback listener, grant per root with 128-cap eviction), Host check (403) / non-GET (501), hidden-component/traversal/symlink-escape rejection (404), per-suffix TYPES map, 30MB cap (413), sandboxed CSP headers; std-TCP accept loop instead of ThreadingHTTPServer, asset_max overridable for tests |
 | `mcp.py` | `src/mcp.rs` | partial | MCP transport (Stdio, Http), Client, result_text, note; wired into CLI via `mcp servers/describe/tools/call` subcommands |
 | `modelmetadata.py` | `src/modelmetadata.rs` | partial | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup(); reads bundled model-metadata.json when present |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
 | `meter.py` / pricing | `src/pricing.rs`, `src/ui.rs` | done | cost(), estimate_cost(), Usage, pricing table; pure utilities: blend, oklch, _hex, tint, shimmer, is_dark, hot, ease, bar_width, ramp, spectrum, gradient; Cell struct, Slam class (clock/done/line/edge), bar(), _block(), footer(), stage() animation frames |
-| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(), new_config(), create(), model_changes, fit_effort, model_efforts, trust, project_key, git_root() (core.fsmonitor=false), front_matter(), skill_dirs()/skills() (SKILL.md discovery, model_invocation flag); context_block()/environment()/project_files()/user_file()/own_command() not yet ported |
+| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(), new_config(), create(), model_changes, fit_effort, model_efforts, trust, project_key, git_root() (core.fsmonitor=false), front_matter(), skill_dirs()/skills() (SKILL.md discovery, model_invocation flag), all_sessions(); context_block()/environment()/project_files()/user_file()/own_command() not yet ported |
 | `snapshots.py` | `src/snapshots.rs` | done | Snapshots class with checkpoint, checkpoint_async, finish, plan, undo, restore_to, restore, restore_paths, preview_restore_to, diff, changes_since; SnapshotError/SnapshotConflict; _literal, _status, _counts; git-backed storage with shared repository, object borrowing, large-file exclusion, file locking; tempdir merge-file for conflict resolution |
+| `stats.py` | `src/stats.rs` | done | Totals (+add unpriced tracking), estimate() at base API rates (no long-context tier; built-in table via pricing_for, then cached_pricing() from synced models.json), freehand()/codex()/claude_code() log readers (+_from/_at variants rooted at explicit sessions/dirs for tests), collect()/collect_at(), report() byte-identical to upstream (header, grouping, $ grouping, cached %); CLI `stats` subcommand itself lives in cli.py, not yet ported |
+| `terminal_child.py` | `src/bin/terminal_child.rs` | done | Unix-only shim binary: ioctl TIOCSCTTY on stdin, then exec the last argv (shell) with -i; non-unix exits 1 |
 | `terminal_theme.py` | `src/terminal_theme.rs` | done | ColorParser (report extraction from the input stream, bracketed-paste protection, partial-report holdback, flush) and ThemeNegotiator (mode-2031 negotiation state machine returning raw writes + decided theme name); prompt_toolkit Vt100Parser wiring has no crossterm counterpart — caller feeds raw chunks and writes returned strings |
 | `terminals.py` | `src/tools.rs` | partial | bash tool, env filtering, validate_args |
 | `usercommands.py` | `src/usercommands.rs` | done | BUILTIN (/init, /review), command_dirs(), available() (builtins + skills + ~/.freehand/commands/*.md with front-matter or first-line descriptions, taken filtered), expand() ($ARGUMENTS substitution/appending); *_with_home variants for env-free testing |
@@ -41,10 +44,7 @@ Discovered by census of `src/freehand/`; port in size order, smallest first.
 
 | Upstream module | Lines | Status | Notes |
 |---|---|---|---|
-| `terminal_child.py` | 17 | missing | tiny terminal child shim |
 | `workbench_state.py` | 89 | missing | SQLite UI state (needs rusqlite or equivalent); KEYS allowlist, draft revision seqs, 48MB/96MB limits |
-| `html_preview.py` | 106 | missing | HTML preview rendering |
-| `stats.py` | 150 | missing | usage statistics |
 | `suggestions.py` | 155 | missing | input suggestions |
 | `modelicons.py` | 156 | missing | model icons (bundled model-icons.json) |
 | `daemon.py` | 170 | missing | daemon mode |

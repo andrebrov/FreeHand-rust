@@ -636,6 +636,34 @@ fn updated_field(data: &Value) -> f64 {
     data.get("updated").and_then(Value::as_f64).unwrap_or(0.0)
 }
 
+/// Every session the person has sent a message in, or that has run a model call; the one they wrote to last
+/// first. (Upstream `all_sessions()`; its `info` dict's `turns` is this port's `turn`.)
+pub fn all_sessions() -> Vec<Value> {
+    let root = sessions_dir();
+    if !root.is_dir() {
+        return Vec::new();
+    }
+    let mut found: Vec<Value> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() && path.join("session.json").exists() {
+                let s = info(&path);
+                let active = s.get("turn").and_then(Value::as_u64).map(|t| t > 0).unwrap_or(false)
+                    || s.get("has_messages").and_then(Value::as_bool).unwrap_or(false);
+                if active {
+                    found.push(s);
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| {
+        let asked = |s: &Value| s.get("asked").and_then(Value::as_f64).unwrap_or(0.0);
+        asked(b).partial_cmp(&asked(a)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    found
+}
+
 pub fn for_cwd(cwd: &Path, interactive_only: bool) -> Vec<Value> {
     let root = sessions_dir();
     if !root.is_dir() {
