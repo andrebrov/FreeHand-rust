@@ -1948,6 +1948,31 @@ pub struct DiffRow {
     pub removed: String,
 }
 
+pub fn file_changes(
+    snaps: &mut crate::snapshots::Snapshots,
+    commit: &str,
+    path: &str,
+) -> Result<(Vec<(String, String, String, String)>, String), crate::snapshots::SnapshotError> {
+    // The files that differ between the checkpoint *commit* and now, as (status, path, lines added, lines
+    // removed; "-" for a binary file), and the unified diff. *path* narrows both to a file or a folder.
+    let found = snaps.diff(commit, None, 10_000_000, path, None)?;
+    let count = |f: &crate::snapshots::FileDiff, key: usize| -> String {
+        if f.binary {
+            "-".to_string()
+        } else if key == 2 {
+            f.added.to_string()
+        } else {
+            f.deleted.to_string()
+        }
+    };
+    let files = found
+        .files
+        .iter()
+        .map(|f| (f.status.clone(), f.path.clone(), count(f, 2), count(f, 3)))
+        .collect();
+    Ok((files, found.patch))
+}
+
 pub fn diff_view(
     files: &[(String, String, String, String)],
     text: &str,

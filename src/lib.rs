@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod pricing;
 pub mod provider;
 pub mod session;
+pub mod snapshots;
 pub mod style;
 pub mod tools;
 pub mod tui;
