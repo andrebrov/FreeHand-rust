@@ -110,6 +110,16 @@ fn strip_images(value: &Value, images: &mut u64) -> Value {
     }
 }
 
+pub fn is_valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 pub fn session_dir() -> PathBuf {
     std::env::var_os("FREEHAND_SESSION")
         .map(PathBuf::from)
