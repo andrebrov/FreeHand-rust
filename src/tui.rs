@@ -651,6 +651,171 @@ fn run_clipboard(cmd: &[&str], text: &str) -> Result<(), ()> {
     }
 }
 
+/// One printed block: how to draw it again at a given width, and its tag
+/// (`"user"` for one of your messages, as upstream reads `obj.tag`).
+pub struct LogBlock {
+    pub render: Box<dyn FnMut(usize) -> String>,
+    pub tag: String,
+}
+
+/// Wraps printing on the full screen: every print is kept, with the log line
+/// it starts on, so the log can be drawn again from any print on: all of it
+/// at a new width, or from a block that changed (a run of commands growing,
+/// then folding into its summary line).
+///
+/// Upstream wraps rich's `Console.print` and re-prints the same renderable
+/// objects into a capture; here each block is a render closure
+/// `width -> String`, and the `LogConsole` owns the [`ScreenLog`] (upstream
+/// wires `log.on_width`/`log.marks` back to it; here [`LogConsole::view`]
+/// drives the width, and [`LogConsole::to_mark`] uses the blocks' marks).
+pub struct LogConsole {
+    pub log: ScreenLog,
+    blocks: Vec<LogBlock>,
+    starts: Vec<usize>,
+    width: usize,
+}
+
+impl LogConsole {
+    pub fn new(width: usize) -> Self {
+        let mut log = ScreenLog::new();
+        log.width = width;
+        Self { log, blocks: Vec::new(), starts: Vec::new(), width }
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    /// Print one block: render it at the current width into the log, keeping
+    /// the closure to draw it again from here.
+    pub fn print_render<F: FnMut(usize) -> String + 'static>(&mut self, tag: &str, mut render: F) {
+        self.starts.push(self.log.mark());
+        let text = render(self.width);
+        self.blocks.push(LogBlock { render: Box::new(render), tag: tag.to_string() });
+        self.log.write(&text);
+    }
+
+    /// Print an already-rendered string (drawn again verbatim on a redraw).
+    pub fn print_text(&mut self, tag: &str, text: &str) {
+        let owned = text.to_string();
+        self.print_render(tag, move |_| owned.clone());
+    }
+
+    pub fn clear(&mut self) {
+        self.blocks.clear();
+        self.starts.clear();
+        self.log.splice(0, "", true);
+    }
+
+    /// The print the next one will be, for `drop_from`.
+    pub fn mark(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Take every print from *n* on off the screen: the part of a reply a cut
+    /// connection left, before the retry writes the reply again.
+    pub fn drop_from(&mut self, n: usize) {
+        if n >= self.blocks.len() {
+            return;
+        }
+        let line = self.starts[n];
+        self.blocks.truncate(n);
+        self.starts.truncate(n);
+        self.log.splice(line, "", false);
+    }
+
+    /// The log lines your messages start on.
+    pub fn marks(&self) -> Vec<usize> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.tag == "user")
+            .map(|(i, _)| self.starts[i])
+            .collect()
+    }
+
+    /// Scroll to the start of your message before (*step* -1) or after (+1)
+    /// the one at the top of the pane; past the last one, to the newest
+    /// output. False when there is none that way. (`ScreenLog::to_mark`, with
+    /// the marks from the blocks.)
+    pub fn to_mark(&mut self, step: i32) -> bool {
+        let mut marks = self.marks();
+        marks.sort_unstable();
+        let top = self.log.top;
+        let ahead: Vec<usize> = if step < 0 {
+            marks.into_iter().filter(|m| *m < top).collect()
+        } else {
+            marks.into_iter().filter(|m| *m > top).collect()
+        };
+        if ahead.is_empty() {
+            if step > 0 && self.log.offset > 0 {
+                self.log.bottom();
+                return true;
+            }
+            return false;
+        }
+        let line = if step < 0 { *ahead.last().unwrap() } else { ahead[0] };
+        self.log.show_line(line, 0);
+        true
+    }
+
+    /// Draw it all again at a new *width*. While scrolled back the print at
+    /// the top of the pane stays there (a resize jumped to the newest
+    /// output); ctrl+o (*force*) shows the newest.
+    pub fn reflow(&mut self, width: usize, force: bool) {
+        if width == self.width && !force {
+            return;
+        }
+        self.width = width;
+        let mut anchor: Option<(usize, usize)> = None;
+        if self.log.offset > 0 && !force && !self.starts.is_empty() {
+            let top = self.log.top;
+            let n = self
+                .starts
+                .iter()
+                .rposition(|s| *s <= top)
+                .unwrap_or(0);
+            anchor = Some((n, top - self.starts[n]));
+        }
+        self.redraw_from(0, false);
+        if let Some((n, within)) = anchor {
+            let end = if n + 1 < self.starts.len() { self.starts[n + 1] } else { self.log.count() };
+            let target = (self.starts[n] + within).min(end.saturating_sub(1).max(self.starts[n]));
+            self.log.show_line(target, 0);
+        }
+    }
+
+    /// Re-render every block from *n* on at the current width and splice the
+    /// result into the log at the line block *n* starts on.
+    pub fn redraw_from(&mut self, n: usize, preserve_view: bool) {
+        if n >= self.blocks.len() {
+            return;
+        }
+        let mut texts: Vec<String> = Vec::new();
+        for block in self.blocks.iter_mut().skip(n) {
+            texts.push((block.render)(self.width));
+        }
+        let mut line = self.starts[n];
+        for (i, text) in texts.iter().enumerate() {
+            self.starts[n + i] = line;
+            line += text.matches('\n').count();
+        }
+        let joined = texts.concat();
+        let whole = n == 0 && !preserve_view;
+        self.log.splice(self.starts[n], &joined, whole);
+    }
+
+    /// The pane content at *width* × *height*, reflowing first when the width
+    /// changed (upstream `LogControl.create_content` → `log.on_width`).
+    pub fn view(&mut self, width: usize, height: usize) -> Vec<Fragments> {
+        if width != self.log.width {
+            self.log.width = width;
+            self.reflow(width, false);
+        }
+        self.log.view(height)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -819,6 +984,73 @@ mod tests {
             vec!["emacs".to_string(), "-nw".to_string(), "-e".to_string(), "(x)".to_string()]
         );
         assert_eq!(shlex_split(""), Vec::<String>::new());
+    }
+
+    #[test]
+    fn log_console_tracks_starts_marks_and_drops() {
+        let mut lc = LogConsole::new(40);
+        lc.print_text("user", "your message\n");
+        lc.print_text("", "reply line\n");
+        assert_eq!(lc.mark(), 2);
+        assert_eq!(lc.marks(), vec![0]);
+        assert_eq!(lc.log.count(), 2);
+        lc.drop_from(1);
+        assert_eq!(lc.mark(), 1);
+        assert_eq!(lc.log.plain(0), "your message");
+        lc.clear();
+        assert_eq!(lc.mark(), 0);
+        assert_eq!(lc.log.count(), 0);
+    }
+
+    #[test]
+    fn log_console_reflow_rerenders_at_new_width() {
+        let mut lc = LogConsole::new(10);
+        lc.print_render("user", |w| format!("w{} first\n", w));
+        lc.print_render("", |w| format!("w{} second\n", w));
+        assert_eq!(lc.log.plain(1), "w10 second");
+        lc.view(20, 5);
+        assert_eq!(lc.log.plain(0), "w20 first");
+        assert_eq!(lc.log.plain(1), "w20 second");
+        // same width again: no redraw, starts unchanged
+        lc.view(20, 5);
+        assert_eq!(lc.log.plain(0), "w20 first");
+    }
+
+    #[test]
+    fn log_console_redraw_from_block_keeps_view_when_scrolled() {
+        let mut lc = LogConsole::new(40);
+        for i in 0..6 {
+            lc.print_text("", &format!("line{i}\n"));
+        }
+        lc.view(40, 3);
+        lc.log.scroll(2);
+        lc.view(40, 3);
+        let top_before = lc.log.top;
+        lc.redraw_from(4, true); // preserve_view: offset kept
+        assert!(lc.log.offset > 0);
+        lc.view(40, 3);
+        assert_eq!(lc.log.top, top_before);
+    }
+
+    #[test]
+    fn log_console_to_mark_uses_block_marks() {
+        let mut lc = LogConsole::new(40);
+        lc.print_text("", "intro\n");
+        lc.print_text("user", "first ask\n");
+        for i in 0..4 {
+            lc.print_text("", &format!("filler{i}\n"));
+        }
+        lc.print_text("user", "second ask\n");
+        lc.print_text("", "tail\n");
+        lc.view(40, 4); // top is line 4 (8 lines, height 4)
+        assert_eq!(lc.log.top, 4);
+        assert!(lc.to_mark(1)); // after 4: the second ask at line 6
+        lc.view(40, 4);
+        assert_eq!(lc.log.top, 6 - 4 + 4 - 4 + 2); // show_line(6,0): offset 8-6-4<0 -> 0... top = count-height
+        assert_eq!(lc.log.offset, 0);
+        assert!(lc.to_mark(-1)); // before line 4: the first ask at line 1
+        lc.view(40, 4);
+        assert_eq!(lc.log.top, 1);
     }
 
     #[test]
