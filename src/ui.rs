@@ -1821,6 +1821,252 @@ impl Spinner {
     }
 }
 
+
+// ---- ui.py JsonEvents, diff_view, discard ----
+
+pub const JSON_SCHEMA: i32 = 1; // of the events `-p --json` prints
+
+/// `freehand -p --json`: one JSON object per line on stdout for what the agent does.
+pub struct JsonEvents<W: std::io::Write> {
+    out: W,
+}
+
+impl<W: std::io::Write> JsonEvents<W> {
+    pub fn new(out: W) -> Self {
+        Self { out }
+    }
+
+    pub fn emit(&mut self, obj: &serde_json::Value) {
+        let _ = writeln!(self.out, "{}", obj);
+        let _ = self.out.flush();
+    }
+
+    pub fn call(&mut self, kind: &str, data: &serde_json::Value) {
+        match kind {
+            "stream" => {
+                let name = match data.get("event").and_then(|v| v.as_str()) {
+                    Some("response.output_text.delta") => Some("text"),
+                    Some("response.reasoning_summary_text.delta") => Some("reasoning"),
+                    _ => None,
+                };
+                if let Some(name) = name {
+                    let delta = data
+                        .get("data")
+                        .and_then(|d| d.get("delta"))
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!(""));
+                    self.emit(&serde_json::json!({"type": name, "delta": delta}));
+                }
+            }
+            "model_call" => {
+                self.emit(&serde_json::json!({
+                    "type": "model_call",
+                    "turn": data.get("turn").cloned().unwrap_or(serde_json::Value::Null),
+                }));
+            }
+            "tool_start" => {
+                self.emit(&serde_json::json!({
+                    "type": "tool_start",
+                    "name": data.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                    "args": data.get("args").cloned().unwrap_or(serde_json::Value::Null),
+                }));
+            }
+            "tool_end" => {
+                let result = data.get("result").map(py_str).unwrap_or_default();
+                self.emit(&serde_json::json!({
+                    "type": "tool_end",
+                    "name": data.get("name").cloned().unwrap_or(serde_json::Value::Null),
+                    "result": result,
+                }));
+            }
+            "transcript_edit" => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), serde_json::json!("context_edit"));
+                if let Some(d) = data.as_object() {
+                    for (k, v) in d {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                self.emit(&serde_json::Value::Object(obj));
+            }
+            "retry" | "transport_fallback" | "compaction_start" | "compaction" | "compaction_failed" => {
+                let mut obj = serde_json::Map::new();
+                obj.insert("type".into(), serde_json::json!(kind));
+                if let Some(d) = data.as_object() {
+                    for (k, v) in d {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                }
+                self.emit(&serde_json::Value::Object(obj));
+            }
+            _ => {}
+        }
+    }
+
+    pub fn close_line(&self) {}
+
+    pub fn settle(&self, _finished: bool) {}
+}
+
+/// Expand tabs to stops of *tabsize* characters (Python `str.expandtabs`).
+pub fn expand_tabs(s: &str, tabsize: usize) -> String {
+    let mut out = String::new();
+    let mut col = 0usize;
+    for c in s.chars() {
+        match c {
+            '\t' => {
+                let n = tabsize - (col % tabsize.max(1));
+                out.extend(std::iter::repeat(' ').take(n));
+                col += n;
+            }
+            '\n' | '\r' => {
+                out.push(c);
+                col = 0;
+            }
+            _ => {
+                out.push(c);
+                col += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The answer to /diff, as styled chunks: a totals head, one row per file,
+/// then the diff with added and removed lines shaded.
+pub struct DiffView {
+    pub head: Vec<(String, String)>,
+    pub rows: Vec<DiffRow>,
+    pub body: Vec<Vec<(String, String)>>,
+}
+
+pub struct DiffRow {
+    pub mark: String,
+    pub mark_style: String,
+    pub name: String,
+    pub added: String,
+    pub removed: String,
+}
+
+pub fn diff_view(
+    files: &[(String, String, String, String)],
+    text: &str,
+    since: &str,
+    width: usize,
+) -> DiffView {
+    let is_count = |x: &str| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit());
+    let count = |idx: usize| -> i64 {
+        files
+            .iter()
+            .map(|f| if idx == 2 { &f.2 } else { &f.3 })
+            .filter(|x| is_count(x))
+            .map(|x| x.parse::<i64>().unwrap_or(0))
+            .sum()
+    };
+    let head = vec![
+        ("dim".to_string(), format!("{} file{} changed {} · ", files.len(), if files.len() != 1 { "s" } else { "" }, since)),
+        ("ok".to_string(), format!("+{}", count(2))),
+        (String::new(), " ".into()),
+        ("err".to_string(), format!("−{}", count(3))),
+    ];
+    let mut rows = Vec::new();
+    for (status, name, added, removed) in files {
+        let (mark, colour) = match status.as_str() {
+            "A" => ("A", "ok"),
+            "D" => ("D", "err"),
+            _ => (status.as_str(), "warn"),
+        };
+        let binary = !is_count(added);
+        rows.push(DiffRow {
+            mark: mark.to_string(),
+            mark_style: colour.to_string(),
+            name: name.clone(),
+            added: if binary {
+                "binary".into()
+            } else if added != "0" {
+                format!("+{}", added)
+            } else {
+                String::new()
+            },
+            removed: if binary || removed == "0" {
+                String::new()
+            } else {
+                format!("−{}", removed)
+            },
+        });
+    }
+    let mut body: Vec<Vec<(String, String)>> = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut shown = 0usize;
+    for line in &lines {
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            let name = rest.split_once(" b/").map(|(_, after)| after).unwrap_or(rest);
+            body.push(vec![("diff.file".to_string(), format!("\n{}\n", name))]);
+            continue;
+        }
+        if ["index ", "--- ", "+++ ", "new file mode", "deleted file mode", "old mode", "new mode",
+            "similarity index"]
+        .iter()
+        .any(|p| line.starts_with(p))
+        {
+            continue;
+        }
+        shown += 1;
+        if shown > DIFF_LINES {
+            let left = lines.iter().filter(|l| matches!(l.chars().next(), Some('+' | '-' | ' ' | '@'))).count() as i64
+                - DIFF_LINES as i64;
+            body.push(vec![(
+                "dim".to_string(),
+                format!("… about {} more lines · /diff PATH shows one file or folder\n", left.max(1)),
+            )]);
+            break;
+        }
+        let cut = fit(&expand_tabs(line, 4), width.max(20));
+        if line.starts_with("@@") {
+            body.push(vec![("diff.hunk".to_string(), format!("{}\n", cut))]);
+        } else if line.starts_with('+') || line.starts_with('-') {
+            let kind = if line.starts_with('+') { "diff.add" } else { "diff.del" };
+            let first = cut.chars().next().map(|c| c.to_string()).unwrap_or_default();
+            let rest: String = cut.chars().skip(1).collect();
+            let pad = " ".repeat(width.saturating_sub(cwidth(&cut)));
+            body.push(vec![
+                (format!("{}.sign", kind), first),
+                (kind.to_string(), format!("{}{}", rest, pad)),
+                (String::new(), "\n".into()),
+            ]);
+        } else {
+            let style = if line.starts_with('\\') || line.starts_with("Binary") { "dim" } else { "" };
+            body.push(vec![(style.to_string(), format!("{}\n", cut))]);
+        }
+    }
+    // right_crop(1): the last line's break, not its shading
+    if let Some(last_chunk) = body.last_mut() {
+        if let Some(last_frag) = last_chunk.last_mut() {
+            if last_frag.1.ends_with('\n') {
+                last_frag.1.pop();
+            }
+        }
+    }
+    DiffView { head, rows, body }
+}
+
+/// Where the trace of a run rooted at *root* goes (upstream `calltrace.trace_dir`):
+/// beside it, never inside.
+pub fn trace_dir_for(root: &Path) -> std::path::PathBuf {
+    let parent = root.parent().unwrap_or_else(|| Path::new(""));
+    if parent.file_name().map(|n| n == "sessions").unwrap_or(false) {
+        let grandparent = parent.parent().unwrap_or_else(|| Path::new(""));
+        return grandparent.join("trace").join(root.file_name().unwrap_or_default());
+    }
+    parent.join(format!(".{}.trace", root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()))
+}
+
+/// Remove a session that was never used, with its call trace.
+pub fn discard(d: &Path) {
+    let _ = std::fs::remove_dir_all(d);
+    let _ = std::fs::remove_dir_all(trace_dir_for(d));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2208,5 +2454,79 @@ mod tests {
         assert_eq!(frags.len(), 3);
         assert!(frags.iter().all(|(st, _)| st.starts_with("fg:")));
         assert_eq!(frags.iter().map(|(_, t)| t.as_str()).collect::<String>(), "abc");
+    }
+
+    #[test]
+    fn test_json_events_shapes() {
+        let mut ev = JsonEvents::new(Vec::<u8>::new());
+        ev.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "hi"}}));
+        ev.call("stream", &serde_json::json!({"event": "response.created", "data": {}}));
+        ev.call("model_call", &serde_json::json!({"turn": 2}));
+        ev.call("tool_end", &serde_json::json!({"name": "bash", "result": "ok"}));
+        ev.call("transcript_edit", &serde_json::json!({"items": 3}));
+        ev.call("retry", &serde_json::json!({"reason": "cut"}));
+        ev.call("mystery", &serde_json::json!({}));
+        ev.close_line();
+        ev.settle(true);
+        let text = String::from_utf8(ev.out).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[0], "{\"type\":\"text\",\"delta\":\"hi\"}");
+        assert_eq!(lines[1], "{\"type\":\"model_call\",\"turn\":2}");
+        assert!(lines[2].contains("\"result\":\"ok\""));
+        assert!(lines[3].contains("\"type\":\"context_edit\"") && lines[3].contains("\"items\":3"));
+        assert!(lines[4].contains("\"type\":\"retry\"") && lines[4].contains("\"reason\":\"cut\""));
+    }
+
+    #[test]
+    fn test_expand_tabs() {
+        assert_eq!(expand_tabs("a\tb", 4), "a   b");
+        assert_eq!(expand_tabs("abcd\te", 4), "abcd    e");
+        assert_eq!(expand_tabs("a\tb\nc\td", 4), "a   b\nc   d");
+    }
+
+    #[test]
+    fn test_diff_view_rows_and_body() {
+        let files = vec![
+            ("A".to_string(), "new.rs".to_string(), "3".to_string(), "0".to_string()),
+            ("M".to_string(), "old.rs".to_string(), "-".to_string(), "-".to_string()),
+            ("D".to_string(), "gone.rs".to_string(), "0".to_string(), "2".to_string()),
+        ];
+        let text = "diff --git a/new.rs b/new.rs\nnew file mode 100644\nindex 000..111\n--- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,3 @@\n+one\n+two\n context\n-old\n\\ No newline\n";
+        let view = diff_view(&files, text, "since lunch", 40);
+        let head_text: String = view.head.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(head_text, "3 files changed since lunch · +3 −2");
+        assert_eq!(view.rows.len(), 3);
+        assert_eq!((view.rows[0].mark.as_str(), view.rows[0].added.as_str()), ("A", "+3"));
+        assert_eq!(view.rows[1].added, "binary");
+        assert_eq!(view.rows[1].removed, "");
+        assert_eq!((view.rows[2].mark.as_str(), view.rows[2].removed.as_str()), ("D", "−2"));
+        let body_text: String = view.body.iter().flatten().map(|(_, t)| t.as_str()).collect();
+        assert!(body_text.contains("\nnew.rs\n"), "{body_text:?}");
+        assert!(body_text.contains("@@ -0,0 +1,3 @@"));
+        assert!(body_text.contains("+one"));
+        assert!(!body_text.contains("index 000"));
+        assert!(!body_text.ends_with('\n')); // right_crop(1)
+        let add_styles: Vec<&str> = view.body[3].iter().map(|(s, _)| s.as_str()).collect();
+        assert!(add_styles.contains(&"diff.add.sign"), "{add_styles:?}");
+    }
+
+    #[test]
+    fn test_discard_and_trace_dir() {
+        let base = std::env::temp_dir().join(format!("freehand-ui-test-{}", std::process::id()));
+        let session = base.join("sessions").join("s1");
+        std::fs::create_dir_all(&session).unwrap();
+        let trace = base.join("trace").join("s1");
+        std::fs::create_dir_all(&trace).unwrap();
+        std::fs::write(session.join("meta.json"), "{}").unwrap();
+        assert_eq!(trace_dir_for(&session), trace);
+        assert_eq!(
+            trace_dir_for(Path::new("/tmp/work/run1")),
+            Path::new("/tmp/work/.run1.trace")
+        );
+        discard(&session);
+        assert!(!session.exists());
+        assert!(!trace.exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
