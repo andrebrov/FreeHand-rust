@@ -13,6 +13,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `brand.py` | `src/brand.rs` | done | MARK, ALONG, WIDTH=9, NAME="Freehand", SLOGAN="Give the model a freehand!"; mark(p), slogan(p), banner(p, version, lines, drawn) |
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
+| `daemon.py` | `src/daemon.rs` | partial | state_path()/read_state() (+*_at home-rooted variants, truthy url/token required), build_id() (FREEHAND_WEB_BUILD override; executable hash for this build, build_id_at() is upstream's sorted-tree hash), call()/ping() (std-TCP HTTP, bearer auth, chunked decode, HTTP status vs transport errors), ensure()/ensure_with() (reuse same build, keep busy stale, replace idle stale incl. 409/refusal handling, log rotation at 5MB, spawn current_exe `web --daemon` in own session, 45s start wait with log tail), write_state_at()/clear_state_at() (0600 atomic state file from serve()); serve() itself deferred pending server.py — default ensure cannot complete until the `web` subcommand exists |
 | `connections.py` | `src/connections.rs` | partial | ProviderInfo/get(), label(), identity(), materialize(), activate(), switch_provider(), credential(), saved_models(), clean_models, validate, service_preset, overview, mutate, picker_config(), models() (via ui::list_models + session metadata), discovery_error() implemented; DiscoveryGuidance equivalent is ui::ModelsError::Guidance |
 | `hooks.py` | `src/hooks.rs` | done | HookSpec, configured(), run_event() with file-based I/O and timeout polling, attach() wiring; pre_bash/post_bash hooks wired into agent::tool_bash |
 | `html_preview.py` | `src/html_preview.rs` | done | HTMLPreviews::url()/close() (lazy loopback listener, grant per root with 128-cap eviction), Host check (403) / non-GET (501), hidden-component/traversal/symlink-escape rejection (404), per-suffix TYPES map, 30MB cap (413), sandboxed CSP headers; std-TCP accept loop instead of ThreadingHTTPServer, asset_max overridable for tests |
@@ -47,7 +48,6 @@ Discovered by census of `src/freehand/`; port in size order, smallest first.
 | Upstream module | Lines | Status | Notes |
 |---|---|---|---|
 | `workbench_state.py` | 89 | missing | SQLite UI state (needs rusqlite or equivalent); KEYS allowlist, draft revision seqs, 48MB/96MB limits |
-| `daemon.py` | 170 | missing | daemon mode |
 | `limits.py` | 190 | missing | rate/cost limits |
 | `gitflow.py` | 230 | missing | git workflow helpers (compare URLs etc.) |
 | `inputs.py` | 294 | missing | input handling |
