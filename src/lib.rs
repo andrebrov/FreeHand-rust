@@ -10,6 +10,7 @@ pub mod session;
 pub mod tools;
 pub mod util;
 pub mod workbench;
+pub mod ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROMPT: &str = include_str!("../prompt.md");
