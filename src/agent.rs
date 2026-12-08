@@ -112,6 +112,8 @@ pub struct Agent {
     pub api_key_override: Option<String>,
     pub last_response_was_edited: bool,
     pub max_turns_override: Option<u64>,
+    pub pre_bash_hook: Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
+    pub post_bash_hook: Option<std::sync::Arc<dyn Fn(&str, i32, f64) + Send + Sync>>,
 }
 
 impl Agent {
@@ -142,6 +144,8 @@ impl Agent {
             api_key_override: None,
             last_response_was_edited: false,
             max_turns_override: None,
+            pre_bash_hook: None,
+            post_bash_hook: None,
         }
     }
 
@@ -473,6 +477,12 @@ impl Agent {
         if timeout < 1 || timeout > 86400 {
             return Ok(format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"));
         }
+        // pre_bash hook: if it returns a reason, block the command
+        if let Some(hook) = &self.pre_bash_hook {
+            if let Some(reason) = hook(&command) {
+                return Ok(format!("bash: blocked by hook: {reason}"));
+            }
+        }
         let outfile = self.out_dir.join(format!("t{:03}_c{}.txt", self.meta.turn, k));
         let cwd = self.cfg.workdir.clone();
         let mut env: BTreeMap<String, String> = std::env::vars().collect();
@@ -480,6 +490,10 @@ impl Agent {
         env = filtered;
         env.insert("FREEHAND_SESSION".into(), self.h.display().to_string());
         let result = tools::bash(&command, timeout, Path::new(&cwd), env, &outfile, self.cfg.tool_output_max_chars)?;
+        // post_bash hook: observational only
+        if let Some(hook) = &self.post_bash_hook {
+            hook(&command, result.exit_code, result.duration_s);
+        }
         self.meta.bash_calls += 1;
         self.journal("tool_result", json!({
             "tool": "bash", "exit_code": result.exit_code, "killed": result.killed,

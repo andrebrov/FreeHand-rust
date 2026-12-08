@@ -431,9 +431,10 @@ impl Snapshots {
             } else {
                 &out.stdout
             };
-            return Err(SnapshotError::Git(
-                String::from_utf8_lossy(text).trim()[..500.min(text.len())].to_string(),
-            ));
+            let lossy = String::from_utf8_lossy(text);
+            let trimmed = lossy.trim();
+            let end = 500.min(trimmed.len());
+            return Err(SnapshotError::Git(trimmed[..end].to_string()));
         }
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }

@@ -10,9 +10,11 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | Upstream module | Rust file(s) | Status | Notes |
 |---|---|---|---|
 | `agent.py` (runtime/) | `src/agent.rs` | partial | Agent loop, Meta, run/run_turn/submit; provider wiring |
+| `brand.py` | `src/brand.rs` | done | MARK, ALONG, WIDTH=9, NAME="Freehand", SLOGAN="Give the model a freehand!"; mark(p), slogan(p), banner(p, version, lines, drawn) |
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |
 | `connections.py` | `src/connections.rs` | partial | ProviderInfo/get(), label(), identity(), materialize(), activate(), switch_provider(), credential(), saved_models(), clean_models, validate, service_preset, overview, mutate, picker_config(), models() (via ui::list_models + session metadata), discovery_error() implemented; DiscoveryGuidance equivalent is ui::ModelsError::Guidance |
+| `hooks.py` | `src/hooks.rs` | done | HookSpec, configured(), run_event() with file-based I/O and timeout polling, attach() wiring; pre_bash/post_bash hooks wired into agent::tool_bash |
 | `mcp.py` | `src/mcp.rs` | partial | MCP transport (Stdio, Http), Client, result_text, note; wired into CLI via `mcp servers/describe/tools/call` subcommands |
 | `modelmetadata.py` | `src/modelmetadata.rs` | partial | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup(); reads bundled model-metadata.json when present |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
