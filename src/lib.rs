@@ -15,6 +15,8 @@ pub mod tui;
 pub mod util;
 pub mod workbench;
 pub mod hooks;
+pub mod terminal_theme;
+pub mod usercommands;
 pub mod ui;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

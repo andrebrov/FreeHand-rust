@@ -676,17 +676,31 @@ pub const USER_SETTINGS: [&str; 18] = [
 ];
 pub const RETRY_BUDGET_S: Option<f64> = None;
 
+/// Git run by Freehand itself in a folder nobody has looked at yet: a repository's own .git/config can name a
+/// command (core.fsmonitor) that `git ls-files` or `git status` would run, so opening a folder would run code.
+pub fn git_root(cwd: &Path) -> Option<PathBuf> {
+    let out = std::process::Command::new("git")
+        .args(["-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"])
+        .current_dir(cwd)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if text.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(text))
+    }
+}
+
 /// What a trust decision is recorded for: the repository a folder is in, or the folder itself.
 pub fn project_key(cwd: &Path) -> String {
     let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let root = std::process::Command::new("git")
-        .args(["-C", resolved.to_str().unwrap_or(""), "rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .and_then(|o| if o.status.success() { Some(o.stdout) } else { None })
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string());
-    root.unwrap_or_else(|| resolved.to_string_lossy().to_string())
+    git_root(&resolved)
+        .map(|r| r.to_string_lossy().to_string())
+        .unwrap_or_else(|| resolved.to_string_lossy().to_string())
 }
 
 /// True or False once the person has said whether they trust this folder, else None.
@@ -713,6 +727,146 @@ pub fn set_trust(cwd: &Path, trusted: bool) -> Result<()> {
     projects.insert(project_key(cwd), json!(if trusted { "trusted" } else { "untrusted" }));
     data["projects"] = Value::Object(projects);
     write_settings(&data)
+}
+
+/// The `key: value` lines between the two `---` lines that open a SKILL.md; a value may be quoted, or run over
+/// indented lines after `>` or `|`. Nothing else of YAML is read: a skill needs its name and description only.
+pub fn front_matter(text: &str) -> std::collections::BTreeMap<String, String> {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return Default::default();
+    }
+    let mut out: std::collections::BTreeMap<String, String> = Default::default();
+    let mut key: Option<String> = None;
+    for line in &lines[1..] {
+        if line.trim() == "---" {
+            break;
+        }
+        if let Some(k) = &key {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if let Some(v) = out.get_mut(k) {
+                    *v = format!("{} {}", *v, line.trim()).trim().to_string();
+                }
+                continue;
+            }
+        }
+        let (name, sep, value) = match line.find(':') {
+            Some(i) => (&line[..i], true, &line[i + 1..]),
+            None => (*line, false, ""),
+        };
+        if !sep || name.trim().is_empty() || name.trim_start().starts_with('#') {
+            continue;
+        }
+        let k = name.trim().to_string();
+        let v = value.trim();
+        let stored = if matches!(v, ">" | "|" | ">-" | "|-") {
+            String::new()
+        } else {
+            v.trim_matches(|c| c == '"' || c == '\'').to_string()
+        };
+        out.insert(k.clone(), stored);
+        key = Some(k);
+    }
+    out
+}
+
+/// Whether a skill may be offered to the model. `disable-model-invocation: true` (or yes) in a SKILL.md's
+/// frontmatter keeps it out of the model's context while leaving it available to the person as a slash command.
+pub fn model_invocation(value: Option<&str>) -> bool {
+    !matches!(
+        value.unwrap_or("").trim().to_lowercase().as_str(),
+        "true" | "yes" | "1"
+    )
+}
+
+/// A skill as the Agent Skills format has it: a directory with a SKILL.md.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Skill {
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub model_invocation: bool,
+}
+
+/// Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's.
+pub fn skill_dirs(cwd: &Path, project: bool) -> Vec<PathBuf> {
+    skill_dirs_with_home(cwd, project, &config::home())
+}
+
+/// Where skills are looked for rooted at *home* (the person's own is *home*/skills).
+pub fn skill_dirs_with_home(cwd: &Path, project: bool, home: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![home.join("skills")];
+    if project {
+        let resolved = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let mut bases: Vec<PathBuf> = Vec::new();
+        for base in [git_root(&resolved).unwrap_or_else(|| resolved.clone()), resolved.clone()] {
+            if !bases.contains(&base) {
+                bases.push(base);
+            }
+        }
+        for base in bases {
+            dirs.push(base.join(".agents").join("skills"));
+            dirs.push(base.join(".freehand").join("skills"));
+        }
+    }
+    dirs
+}
+
+/// Skills as the Agent Skills format has them: a directory with a SKILL.md that opens with a name and a
+/// description. One entry per name; a later directory (the project's) replaces an earlier one (the person's).
+pub fn skills(cwd: &Path, project: bool) -> Vec<Skill> {
+    skills_with_home(cwd, project, &config::home())
+}
+
+/// Skills rooted at *home* (see `skills`).
+pub fn skills_with_home(cwd: &Path, project: bool, home: &Path) -> Vec<Skill> {
+    let mut found: Vec<Skill> = Vec::new();
+    for root in skill_dirs_with_home(cwd, project, home) {
+        if !root.is_dir() {
+            continue;
+        }
+        let mut files: Vec<PathBuf> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let candidate = entry.path().join("SKILL.md");
+                if candidate.is_file() {
+                    files.push(candidate);
+                }
+            }
+        }
+        files.sort();
+        for f in files {
+            let text = match fs::read_to_string(&f) {
+                Ok(t) => t.chars().take(8000).collect::<String>(),
+                Err(_) => continue,
+            };
+            let meta = front_matter(&text);
+            let parent_name = f
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = meta.get("name").cloned().unwrap_or(parent_name);
+            let description: String = meta
+                .get("description")
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_default()
+                .chars()
+                .take(500)
+                .collect();
+            let skill = Skill {
+                name: name.clone(),
+                description,
+                path: f.display().to_string(),
+                model_invocation: model_invocation(meta.get("disable-model-invocation").map(|s| s.as_str())),
+            };
+            match found.iter_mut().find(|s| s.name == name) {
+                Some(existing) => *existing = skill,
+                None => found.push(skill),
+            }
+        }
+    }
+    found
 }
 
 /// The reasoning efforts to offer for *model* at the config's service.
@@ -1050,5 +1204,66 @@ mod tests {
         assert_eq!(config.get("model").and_then(Value::as_str), Some(DEFAULT_MODEL));
         assert_eq!(config.get("reasoning_effort").and_then(Value::as_str), Some(DEFAULT_REASONING_EFFORT));
         assert_eq!(config.get("auth").and_then(Value::as_str), Some("auto"));
+    }
+
+    #[test]
+    fn front_matter_basic_and_quoted() {
+        let m = front_matter("---\nname: \"demo\"\ndescription: 'does things'\n---\nbody\n");
+        assert_eq!(m.get("name").map(|s| s.as_str()), Some("demo"));
+        assert_eq!(m.get("description").map(|s| s.as_str()), Some("does things"));
+    }
+
+    #[test]
+    fn front_matter_none_without_opening_marker() {
+        assert!(front_matter("name: demo\n").is_empty());
+        assert!(front_matter("").is_empty());
+    }
+
+    #[test]
+    fn front_matter_block_scalar_then_continuation() {
+        let m = front_matter("---\ndescription: >\n  folded here\nname: x\n---\n");
+        assert_eq!(m.get("description").map(|s| s.as_str()), Some("folded here"));
+        assert_eq!(m.get("name").map(|s| s.as_str()), Some("x"));
+    }
+
+    #[test]
+    fn front_matter_skips_comments_and_colonless() {
+        let m = front_matter("---\n# note: ignored\nno colon here\nname: kept\n---\n");
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.get("name").map(|s| s.as_str()), Some("kept"));
+    }
+
+    #[test]
+    fn model_invocation_disabled_only_on_true_values() {
+        assert!(!model_invocation(Some("true")));
+        assert!(!model_invocation(Some(" YES ")));
+        assert!(!model_invocation(Some("1")));
+        assert!(model_invocation(Some("false")));
+        assert!(model_invocation(None));
+    }
+
+    #[test]
+    fn skills_reads_home_and_project_later_wins() {
+        let home = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let write_skill = |root: &Path, dir: &str, desc: &str| {
+            let d = root.join(dir);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("SKILL.md"), format!("---\nname: demo\ndescription: {desc}\n---\nbody\n")).unwrap();
+        };
+        write_skill(&home.path().join("skills"), "demo", "mine");
+        write_skill(
+            &cwd.path().join(".agents").join("skills"),
+            "demo",
+            "project\n   version",
+        );
+        let found = skills_with_home(cwd.path(), true, home.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].description, "project version");
+        assert!(found[0].model_invocation);
+        // without project, only the person's own
+        let found = skills_with_home(cwd.path(), false, home.path());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].description, "mine");
     }
 }

@@ -19,9 +19,11 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `modelmetadata.py` | `src/modelmetadata.rs` | partial | clean(), capabilities(), build(), effort_levels(), build_efforts(), efforts(), bundled()/bundled_efforts(), lookup(); reads bundled model-metadata.json when present |
 | `acp.py` | `src/provider.rs` | missing | ACP not implemented |
 | `meter.py` / pricing | `src/pricing.rs`, `src/ui.rs` | done | cost(), estimate_cost(), Usage, pricing table; pure utilities: blend, oklch, _hex, tint, shimmer, is_dark, hot, ease, bar_width, ramp, spectrum, gradient; Cell struct, Slam class (clock/done/line/edge), bar(), _block(), footer(), stage() animation frames |
-| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(), new_config(), create(), model_changes, fit_effort, model_efforts, trust, project_key |
+| `session.py` | `src/session.rs` | partial | new_session, resolve, list_sessions, title, settings, gateway(), gateway_route(), models_cache(), models_stale(), context_window(), model_metadata(), set_title(), auto_titles(), find(), for_cwd(), info(), new_config(), create(), model_changes, fit_effort, model_efforts, trust, project_key, git_root() (core.fsmonitor=false), front_matter(), skill_dirs()/skills() (SKILL.md discovery, model_invocation flag); context_block()/environment()/project_files()/user_file()/own_command() not yet ported |
 | `snapshots.py` | `src/snapshots.rs` | done | Snapshots class with checkpoint, checkpoint_async, finish, plan, undo, restore_to, restore, restore_paths, preview_restore_to, diff, changes_since; SnapshotError/SnapshotConflict; _literal, _status, _counts; git-backed storage with shared repository, object borrowing, large-file exclusion, file locking; tempdir merge-file for conflict resolution |
+| `terminal_theme.py` | `src/terminal_theme.rs` | done | ColorParser (report extraction from the input stream, bracketed-paste protection, partial-report holdback, flush) and ThemeNegotiator (mode-2031 negotiation state machine returning raw writes + decided theme name); prompt_toolkit Vt100Parser wiring has no crossterm counterpart — caller feeds raw chunks and writes returned strings |
 | `terminals.py` | `src/tools.rs` | partial | bash tool, env filtering, validate_args |
+| `usercommands.py` | `src/usercommands.rs` | done | BUILTIN (/init, /review), command_dirs(), available() (builtins + skills + ~/.freehand/commands/*.md with front-matter or first-line descriptions, taken filtered), expand() ($ARGUMENTS substitution/appending); *_with_home variants for env-free testing |
 | `prompt.md` | `src/lib.rs` (PROMPT) | done | include_str!("../prompt.md") |
 | `__main__.py` | `src/main.rs` | partial | main entry point |
 | `server.py` | — | missing | HTTP server not implemented |
@@ -32,6 +34,31 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 | `desktop/` | — | missing | Desktop app not implemented |
 | `auth` (cli Login) | `src/auth.rs` | partial | ChatGPT OAuth authorize/token/refresh, auth.json |
 | `runtime/` (agent harness) | `src/agent.rs` | partial | Core run loop present |
+
+## Remaining upstream modules (not yet started)
+
+Discovered by census of `src/freehand/`; port in size order, smallest first.
+
+| Upstream module | Lines | Status | Notes |
+|---|---|---|---|
+| `terminal_child.py` | 17 | missing | tiny terminal child shim |
+| `workbench_state.py` | 89 | missing | SQLite UI state (needs rusqlite or equivalent); KEYS allowlist, draft revision seqs, 48MB/96MB limits |
+| `html_preview.py` | 106 | missing | HTML preview rendering |
+| `stats.py` | 150 | missing | usage statistics |
+| `suggestions.py` | 155 | missing | input suggestions |
+| `modelicons.py` | 156 | missing | model icons (bundled model-icons.json) |
+| `daemon.py` | 170 | missing | daemon mode |
+| `limits.py` | 190 | missing | rate/cost limits |
+| `gitflow.py` | 230 | missing | git workflow helpers (compare URLs etc.) |
+| `inputs.py` | 294 | missing | input handling |
+| `copilot_bridge.py` | 296 | missing | Copilot SDK bridge (referenced by ui models discovery) |
+| `export.py` | 375 | missing | transcript export |
+| `acp.py` | 444 | missing | Agent Client Protocol (listed above against provider.rs) |
+| `acp_mcp.py` | 329 | missing | ACP↔MCP bridge |
+| `workbench.py` | 774 | partial | HTTP workbench endpoints; `src/workbench.rs` covers WorkbenchError/require/endpoint/validate_advanced/ADVANCED only |
+| `control.py` | 1134 | missing | control plane |
+| `server.py` | 1244 | missing | HTTP server (listed above) |
+| `cli.py` remainder | — | partial | beyond current clap subcommands |
 
 ## Rust-specific modules
 
