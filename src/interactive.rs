@@ -68,6 +68,7 @@ enum PickerKind {
     UndoOverwrite,
     PutBack { before: String, paths: Vec<String> },
     Theme,
+    History { sent: Vec<String>, left: String },
 }
 
 const THINKING_MODES: [&str; 3] = ["titles", "full", "off"];
@@ -1508,6 +1509,13 @@ impl Ui {
                 }
                 _ => self.finish_theme(""),
             },
+            PickerKind::History { sent, left } => match outcome {
+                SelectOutcome::Pick(Some(i)) => {
+                    let picked = sent.get(i).cloned();
+                    self.finish_history_search(picked, &left);
+                }
+                _ => self.finish_history_search(None, &left),
+            },
             PickerKind::ConfirmDelete { path, .. } => {
                 let everywhere = self.resume_everywhere;
                 if outcome == SelectOutcome::Pick(Some(1)) {
@@ -1661,6 +1669,9 @@ impl Ui {
                         PickerKind::UndoOverwrite => {}
                         PickerKind::PutBack { .. } => self.undo_flow_fresh(),
                         PickerKind::Theme => self.finish_theme(""),
+                        PickerKind::History { left, .. } => {
+                            self.finish_history_search(None, &left)
+                        }
                         PickerKind::ConfirmDelete { .. } => {
                             self.open_resume_picker_scoped(self.resume_everywhere)
                         }
@@ -1741,6 +1752,7 @@ impl Ui {
         let trimmed = text.trim();
         if !trimmed.is_empty() && self.history.last().map(|h| h.as_str()) != Some(trimmed) {
             self.history.push(trimmed.to_string());
+            self.store_history(trimmed);
         }
         self.submit_line(text);
     }
@@ -1787,6 +1799,76 @@ impl Ui {
             let text = self.history[idx + 1].clone();
             let len = text.chars().count();
             self.input.set_document(&text, len);
+        }
+    }
+
+    fn project_history(&self) -> Option<inputs::ProjectHistory> {
+        let agent = self.agent.as_ref()?;
+        Some(inputs::ProjectHistory::new(
+            &crate::config::home().join("history"),
+            &workdir_of(agent),
+        ))
+    }
+
+    fn store_history(&self, text: &str) {
+        if let Some(ph) = self.project_history() {
+            let _ = ph.store_string(text);
+        }
+    }
+
+    /// Ctrl-R: what was sent, newest first, filtered by typing; the pick goes
+    /// in the input, else what was there (upstream `search_history`).
+    fn open_history_search(&mut self) {
+        let mut sent: Vec<String> = Vec::new();
+        for text in self.history.iter().rev() {
+            if !sent.contains(text) {
+                sent.push(text.clone());
+            }
+        }
+        if sent.is_empty() {
+            self.flash("Nothing sent yet", 1.5);
+            return;
+        }
+        let left = self.input.text.clone();
+        let rows: Vec<(String, String)> = sent
+            .iter()
+            .map(|t| {
+                let first: String = t.lines().next().unwrap_or("").chars().take(200).collect();
+                let detail = if t.contains('\n') {
+                    format!("+{} lines", t.lines().count() - 1)
+                } else {
+                    String::new()
+                };
+                (first, detail)
+            })
+            .collect();
+        self.picker = Some(Picker {
+            state: SelectState::new("Search what you sent", rows, 0, true, None),
+            subtitle: "Type to filter · Enter puts it in the input".to_string(),
+            keys_hint: String::new(),
+            kind: PickerKind::History { sent, left },
+        });
+    }
+
+    /// The pick (or the input as it was, on cancel) goes back in the input;
+    /// a replaced draft is appended to the history (↑ brings it back).
+    fn finish_history_search(&mut self, picked: Option<String>, left: &str) {
+        let text = match &picked {
+            Some(text) => {
+                if !left.trim().is_empty() && left != text {
+                    self.history.push(left.to_string());
+                    self.store_history(left);
+                }
+                text.clone()
+            }
+            None => left.to_string(),
+        };
+        self.history_idx = None;
+        self.history_stash.clear();
+        let len = text.chars().count();
+        self.input.set_document(&text, len);
+        if !self.busy {
+            self.refresh_menu();
         }
     }
 
@@ -2473,6 +2555,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         KeyCode::Char('f') if ctrl => {
             let _ = ui.find.start(true);
         }
+        KeyCode::Char('r') if ctrl && !ui.menu_visible() => ui.open_history_search(),
         KeyCode::Char('l') if ctrl => ui.full_redraw = true,
         KeyCode::Char('p') if alt => {
             if ui.busy {
@@ -2547,6 +2630,12 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
             }
         });
     }
+    let mut seeded_history = inputs::ProjectHistory::new(
+        &crate::config::home().join("history"),
+        &workdir,
+    )
+    .load_history_strings();
+    seeded_history.reverse();
     let mut ui = Ui {
         model: agent.cfg.model.clone(),
         session_label: session::session_id(&agent.h),
@@ -2565,7 +2654,7 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         busy: false,
         cancel: None,
         pending: Vec::new(),
-        history: Vec::new(),
+        history: seeded_history,
         history_idx: None,
         history_stash: String::new(),
         menu: Vec::new(),
