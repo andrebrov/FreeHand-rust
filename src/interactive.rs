@@ -1907,15 +1907,29 @@ impl Ui {
             }
         }
         {
-            let mut lines = Vec::new();
+            let mut chunks: Vec<(String, Vec<String>)> = Vec::new();
             if let Ok(mut r) = self.renderer.lock() {
                 for e in &entries {
                     r.replay(e);
+                    let lines = r.take_lines();
+                    if !lines.is_empty() {
+                        let tag = if e.get("kind").and_then(Value::as_str) == Some("user") {
+                            "user"
+                        } else {
+                            "replay"
+                        };
+                        chunks.push((tag.to_string(), lines));
+                    }
                 }
                 r.end_group();
-                lines = r.take_lines();
+                let lines = r.take_lines();
+                if !lines.is_empty() {
+                    chunks.push(("replay".to_string(), lines));
+                }
             }
-            self.print_lines("replay", &lines);
+            for (tag, lines) in &chunks {
+                self.print_lines(tag, lines);
+            }
         }
         if resumed {
             if let Some(agent) = self.agent.as_ref() {
@@ -1956,10 +1970,10 @@ impl Ui {
     }
 
     /// A transient line in the footer (upstream InputArea.flash, 4s by default).
-    fn flash(&mut self, text: &str, secs: u64) {
+    fn flash(&mut self, text: &str, secs: f64) {
         self.flash = Some((
             text.to_string(),
-            std::time::Instant::now() + std::time::Duration::from_secs(secs),
+            std::time::Instant::now() + std::time::Duration::from_secs_f64(secs),
         ));
     }
 
@@ -1975,7 +1989,7 @@ impl Ui {
         };
         if expanded && self.hidden_steps > 0 && !self.busy {
             self.redraw_conversation(true);
-            self.flash("Showing every step and command · ctrl+o to fold the commands", 4);
+            self.flash("Showing every step and command · ctrl+o to fold the commands", 4.0);
             return;
         }
         if !self.busy
@@ -1993,7 +2007,7 @@ impl Ui {
             } else {
                 "Commands folded · ctrl+o to show them"
             },
-            4,
+            4.0,
         );
     }
 
@@ -2306,15 +2320,23 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => ui.find.end(Some(&mut ui.console.log)),
             KeyCode::Char('c') if ctrl => ui.find.end(Some(&mut ui.console.log)),
-            KeyCode::Enter | KeyCode::Up => {
+            KeyCode::Enter | KeyCode::Up if !alt && !ctrl => {
                 ui.find.mode = Some(FindMode::Moving);
                 ui.find.step(&mut ui.console.log, -1);
+            }
+            KeyCode::Up if alt || ctrl => {
+                if !ui.console.to_mark(-1) {
+                    ui.flash("No earlier message of yours", 1.5);
+                }
+            }
+            KeyCode::Down if alt || ctrl => {
+                ui.console.to_mark(1);
             }
             KeyCode::Char('p') if ctrl => {
                 ui.find.mode = Some(FindMode::Moving);
                 ui.find.step(&mut ui.console.log, -1);
             }
-            KeyCode::Down => {
+            KeyCode::Down if !alt && !ctrl => {
                 ui.find.mode = Some(FindMode::Moving);
                 ui.find.step(&mut ui.console.log, 1);
             }
@@ -2373,11 +2395,11 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                 ui.accept_selected();
                 return;
             }
-            KeyCode::Up => {
+            KeyCode::Up if !alt && !ctrl => {
                 ui.menu_at = (ui.menu_at + len - 1) % len;
                 return;
             }
-            KeyCode::Down => {
+            KeyCode::Down if !alt && !ctrl => {
                 ui.menu_at = (ui.menu_at + 1) % len;
                 return;
             }
@@ -2454,7 +2476,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         KeyCode::Char('l') if ctrl => ui.full_redraw = true,
         KeyCode::Char('p') if alt => {
             if ui.busy {
-                ui.flash("Alt-P switches the model once it is done (esc stops it)", 2);
+                ui.flash("Alt-P switches the model once it is done (esc stops it)", 2.0);
             } else {
                 ui.open_model_picker();
             }
@@ -2466,6 +2488,14 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
             ui.input.insert_text(c.encode_utf8(&mut buf), true);
         }
         KeyCode::Enter => ui.take_input_and_submit(),
+        KeyCode::Up if alt || ctrl => {
+            if !ui.console.to_mark(-1) {
+                ui.flash("No earlier message of yours", 1.5);
+            }
+        }
+        KeyCode::Down if alt || ctrl => {
+            ui.console.to_mark(1);
+        }
         KeyCode::Up => ui.history_up(),
         KeyCode::Down => ui.history_down(),
         KeyCode::Backspace => {
@@ -2719,7 +2749,7 @@ fn event_loop(
                                 if let Some(text) = copied {
                                     let n = text.chars().count();
                                     crate::tui::copy_to_clipboard(&text);
-                                    ui.flash(&format!("Copied {n} characters"), 2);
+                                    ui.flash(&format!("Copied {n} characters"), 2.0);
                                 }
                             }
                         }
