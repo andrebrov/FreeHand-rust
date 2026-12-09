@@ -40,6 +40,8 @@ pub struct Config {
     pub stream_max_retries: u32,
     pub unbounded_connection_retries: bool,
     pub stream_idle_timeout_ms: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 impl Default for Config {
@@ -77,6 +79,7 @@ impl Default for Config {
             stream_max_retries: 5,
             unbounded_connection_retries: true,
             stream_idle_timeout_ms: 300_000,
+            extra: Map::new(),
         }
     }
 }
@@ -118,6 +121,18 @@ impl Config {
 
     pub fn merged_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or_else(|_| json!({}))
+    }
+
+    pub fn get(&self, key: &str) -> Option<Value> {
+        self.merged_value().get(key).cloned().filter(|v| !v.is_null()).or_else(|| self.extra.get(key).cloned())
+    }
+
+    pub fn set(&mut self, key: &str, value: Value) {
+        let mut merged = self.merged_value();
+        merged[key] = value;
+        if let Ok(updated) = serde_json::from_value::<Config>(merged) {
+            *self = updated;
+        }
     }
 }
 

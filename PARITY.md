@@ -9,7 +9,7 @@ Status key: `done` = implemented in Rust, `partial` = subset implemented, `missi
 
 | Upstream module | Rust file(s) | Status | Notes |
 |---|---|---|---|
-| `agent.py` (runtime/) | `src/agent.rs` | partial | Agent loop, Meta, run/run_turn/submit; provider wiring |
+| `agent.py` (runtime/) | `src/agent.rs` | partial | Agent loop, Meta, run/run_turn/submit; provider wiring; observer seam (`model_call`/`tool_start`/`tool_end`/`retry`/`delivered`/`transcript_edit`/`log`), cancel state (flag + bash process group, cancel-aware backoff/gate waits), inbox (`queue_message`/`unqueue`/`take_pending`/`steered`), `sync()`, `interrupted()` via `provider::open_calls`, session flock in `submit`/`run` (`SessionBusy`), journal `ts` + string `tool_call` args. Missing: stream events + socket abort (buffered provider), refusal/compaction recovery paths, `failure_text` full port, live steering transport |
 | `brand.py` | `src/brand.rs` | done | MARK, ALONG, WIDTH=9, NAME="Freehand", SLOGAN="Give the model a freehand!"; mark(p), slogan(p), banner(p, version, lines, drawn) |
 | `cli.py` | `src/main.rs` | partial | clap subcommands (Login, Sessions, Transcript, Config, Paths), interactive mode |
 | `config.py` | `src/config.rs` | partial | Config::load/Default, Pricing struct |

@@ -1,4 +1,4 @@
-use freehand::agent::{Agent, Meta};
+use freehand::agent::{Agent, Meta, SessionLock};
 use freehand::config::Config;
 use freehand::util;
 use serde_json::{json, Value};
@@ -190,7 +190,7 @@ fn max_turns_resets_for_each_submission_without_restarting() {
     let mut agent = Agent::new(&h);
     agent.start();
     for total in [2u64, 4] {
-        let (status, summary) = agent.submit("keep going");
+        let (status, summary) = agent.submit("keep going", vec![], true).unwrap();
         assert_eq!(status, "stopped_max_turns");
         assert_eq!(summary, "max_turns=2 reached");
         let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
@@ -198,7 +198,7 @@ fn max_turns_resets_for_each_submission_without_restarting() {
         assert_eq!(meta.model_calls, total);
         assert_eq!(requests.lock().unwrap().len() as u64, total);
     }
-    let (status, summary) = agent.submit("finish");
+    let (status, summary) = agent.submit("finish", vec![], true).unwrap();
     assert_eq!(status, "replied");
     assert_eq!(summary, "done");
     handle.join().unwrap();
@@ -386,4 +386,97 @@ fn a_reply_cut_off_by_the_output_limit_does_not_end_the_run() {
     assert_eq!(meta.status, "done");
     assert_eq!(meta.finish_summary.as_deref(), Some("whole answer"));
     assert_eq!(requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn observer_sees_model_and_tool_events_and_journal_uses_ts_and_string_args() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![
+        json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "true", "description": "Run true"}))], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+        json!({"id": "resp1", "status": "completed", "model": "fake", "output": [say("done")], "usage": {"input_tokens": 1, "output_tokens": 1}}),
+    ];
+    let (base, _, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    let events = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let seen = events.clone();
+    agent.observer = Some(Arc::new(move |kind: &str, data: Value| seen.lock().unwrap().push((kind.to_string(), data))));
+    assert_eq!(agent.run().unwrap(), 0);
+    handle.join().unwrap();
+    let kinds: Vec<String> = events.lock().unwrap().iter().map(|(k, _)| k.clone()).collect();
+    assert!(kinds.iter().any(|k| k == "model_call"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k == "tool_start"), "{kinds:?}");
+    assert!(kinds.iter().any(|k| k == "tool_end"), "{kinds:?}");
+    let journal = fs::read_to_string(h.join("log/journal.jsonl")).unwrap();
+    for line in journal.lines() {
+        let ev: Value = serde_json::from_str(line).unwrap();
+        assert!(ev.get("ts").is_some(), "journal line without ts: {line}");
+        if ev["kind"] == "tool_call" {
+            assert!(ev["args"].is_string(), "tool_call args must be a JSON string: {line}");
+        }
+    }
+}
+
+#[test]
+fn queued_message_is_delivered_before_the_first_call_and_unqueue_takes_it_back() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![json!({"id": "resp0", "status": "completed", "model": "fake", "output": [say("ok")], "usage": {"input_tokens": 1, "output_tokens": 1}})];
+    let (base, requests, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({}));
+    let mut agent = Agent::new(&h);
+    agent.start();
+    agent.queue_message("take back", vec![]);
+    assert!(agent.unqueue("take back"));
+    assert!(!agent.unqueue("take back"));
+    agent.queue_message("queued hello", vec![]);
+    let (status, _) = agent.submit("first", vec![], true).unwrap();
+    handle.join().unwrap();
+    assert_eq!(status, "replied");
+    let reqs = requests.lock().unwrap();
+    let input = reqs[0]["input"].to_string();
+    assert!(input.contains("queued hello"), "{input}");
+    let journal = fs::read_to_string(h.join("log/journal.jsonl")).unwrap();
+    assert!(journal.lines().any(|line| {
+        let ev: Value = serde_json::from_str(line).unwrap();
+        ev["kind"] == "user" && ev["text"] == "queued hello" && ev["queued"] == true
+    }));
+}
+
+#[test]
+fn cancel_kills_a_running_command_and_interrupted_closes_the_open_call() {
+    let tmp = tempdir().unwrap();
+    let responses = vec![json!({"id": "resp0", "status": "completed", "model": "fake", "output": [call("bash", 1, json!({"command": "sleep 30", "description": "Sleep", "timeout_s": 60}))], "usage": {"input_tokens": 1, "output_tokens": 1}})];
+    let (base, _, _, handle) = serve(responses);
+    let h = session(tmp.path(), &base, json!({"bash_timeout_s": 60}));
+    let mut agent = Agent::new(&h);
+    agent.start();
+    let cancel = agent.cancel_state.clone();
+    let worker = thread::spawn(move || {
+        let result = agent.submit("sleep", vec![], true);
+        (agent, result)
+    });
+    thread::sleep(std::time::Duration::from_millis(700));
+    cancel.set();
+    let (mut agent, result) = worker.join().unwrap();
+    handle.join().unwrap();
+    let (status, _) = result.unwrap();
+    assert_eq!(status, "cancelled");
+    agent.interrupted();
+    let items: Value = util::read_json(&h.join("transcript.json")).unwrap().unwrap();
+    let items = items["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output")
+        && i["output"].as_str().unwrap().contains("[interrupted by the user before this finished]")));
+    let meta: Meta = serde_json::from_value(util::read_json(&h.join(".state/meta.json")).unwrap().unwrap()).unwrap();
+    assert_eq!(meta.status, "idle");
+}
+
+#[test]
+fn submit_refuses_when_another_process_holds_the_session_lock() {
+    let tmp = tempdir().unwrap();
+    let h = session(tmp.path(), "http://127.0.0.1:1", json!({}));
+    let mut agent = Agent::new(&h);
+    agent.start();
+    let _lock = SessionLock::acquire(&h.join(".state")).unwrap();
+    let err = agent.submit("hello", vec![], true).unwrap_err();
+    assert!(err.0.contains("already running"), "{}", err.0);
 }

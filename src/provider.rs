@@ -120,6 +120,191 @@ pub fn tool_result(kind: ProviderKind, call_id: Option<&str>, output: &str) -> V
     }
 }
 
+/// A user message from text plus image parts (kind-agnostic `input_image` parts, as `inputs::image_part`
+/// makes), converted to the provider's own shape: upstream's `provider.user(parts)`.
+pub fn user_parts(kind: ProviderKind, text: &str, images: &[Value]) -> Value {
+    let mut parts: Vec<Value> = vec![json!({"type": "input_text", "text": text})];
+    parts.extend(images.iter().cloned());
+    match kind {
+        ProviderKind::Responses => json!({"type": "message", "role": "user", "content": parts}),
+        ProviderKind::Anthropic => {
+            let content: Vec<Value> = parts
+                .iter()
+                .map(|p| {
+                    let url = p.get("image_url").and_then(Value::as_str).unwrap_or("");
+                    if p.get("type").and_then(Value::as_str) == Some("input_image") {
+                        if let Some((media, data)) = data_url(url) {
+                            return json!({"type": "image", "source": {"type": "base64", "media_type": media, "data": data}});
+                        }
+                    }
+                    json!({"type": "text", "text": p.get("text").and_then(Value::as_str).unwrap_or("")})
+                })
+                .collect();
+            json!({"role": "user", "content": content})
+        }
+        ProviderKind::Chat => {
+            if parts.iter().all(|p| p.get("type").and_then(Value::as_str) == Some("input_text")) {
+                let text: String = parts.iter().filter_map(|p| p.get("text").and_then(Value::as_str)).collect();
+                json!({"role": "user", "content": text})
+            } else {
+                let content: Vec<Value> = parts
+                    .iter()
+                    .map(|p| {
+                        if p.get("type").and_then(Value::as_str) == Some("input_image") {
+                            json!({"type": "image_url", "image_url": {"url": p.get("image_url").cloned().unwrap_or(Value::Null)}})
+                        } else {
+                            json!({"type": "text", "text": p.get("text").and_then(Value::as_str).unwrap_or("")})
+                        }
+                    })
+                    .collect();
+                json!({"role": "user", "content": content})
+            }
+        }
+    }
+}
+
+fn data_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let (media, data) = rest.split_once(";base64,")?;
+    Some((media.to_string(), data.to_string()))
+}
+
+/// Call IDs that have no result yet (after an interrupt), in transcript order. Mirrors upstream
+/// `provider.open_calls` for each API.
+pub fn open_calls(kind: ProviderKind, items: &[Value]) -> Vec<Option<String>> {
+    match kind {
+        ProviderKind::Responses => {
+            let answered: std::collections::HashSet<Option<String>> = items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+                .map(|i| i.get("call_id").and_then(Value::as_str).map(String::from))
+                .collect();
+            items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
+                .map(|i| i.get("call_id").and_then(Value::as_str).map(String::from))
+                .filter(|id| !answered.contains(id))
+                .collect()
+        }
+        ProviderKind::Chat => {
+            let answered: std::collections::HashSet<Option<String>> = items
+                .iter()
+                .filter(|i| i.get("role").and_then(Value::as_str) == Some("tool"))
+                .map(|i| i.get("tool_call_id").and_then(Value::as_str).map(String::from))
+                .collect();
+            items
+                .iter()
+                .filter(|i| i.get("role").and_then(Value::as_str) == Some("assistant"))
+                .flat_map(|i| i.get("tool_calls").and_then(Value::as_array).cloned().unwrap_or_default())
+                .map(|c| c.get("id").and_then(Value::as_str).map(String::from))
+                .filter(|id| !answered.contains(id))
+                .collect()
+        }
+        ProviderKind::Anthropic => {
+            let answered: std::collections::HashSet<Option<String>> = items
+                .iter()
+                .filter(|i| i.get("role").and_then(Value::as_str) == Some("user"))
+                .filter_map(|i| i.get("content").and_then(Value::as_array))
+                .flat_map(|blocks| blocks.iter())
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+                .map(|b| b.get("tool_use_id").and_then(Value::as_str).map(String::from))
+                .collect();
+            items
+                .iter()
+                .filter(|i| i.get("role").and_then(Value::as_str) == Some("assistant"))
+                .filter_map(|i| i.get("content").and_then(Value::as_array))
+                .flat_map(|blocks| blocks.iter())
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                .map(|b| b.get("id").and_then(Value::as_str).map(String::from))
+                .filter(|id| !answered.contains(id))
+                .collect()
+        }
+    }
+}
+
+/// Give every open call a result with *text*, placed where the API wants it (right after its call, or after
+/// the run of calls it belongs to). Returns how many were added. Mirrors upstream `provider.pair_calls`.
+pub fn pair_calls(kind: ProviderKind, items: &mut Vec<Value>, text: &str) -> usize {
+    match kind {
+        ProviderKind::Responses => {
+            let have: std::collections::HashSet<Option<String>> = items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
+                .map(|i| i.get("call_id").and_then(Value::as_str).map(String::from))
+                .collect();
+            let mut out: Vec<Value> = Vec::with_capacity(items.len());
+            let mut pending: Vec<Option<String>> = vec![];
+            let mut added = 0usize;
+            for it in items.iter().chain(std::iter::once(&Value::Null)) {
+                let ty = it.get("type").and_then(Value::as_str);
+                if !pending.is_empty() && !matches!(ty, Some("function_call" | "function_call_output")) {
+                    for c in pending.drain(..) {
+                        out.push(json!({"type": "function_call_output", "call_id": c, "output": text}));
+                        added += 1;
+                    }
+                }
+                if !it.is_null() {
+                    out.push(it.clone());
+                }
+                if ty == Some("function_call") {
+                    let id = it.get("call_id").and_then(Value::as_str).map(String::from);
+                    if !have.contains(&id) {
+                        pending.push(id);
+                    }
+                }
+            }
+            *items = out;
+            added
+        }
+        ProviderKind::Chat => {
+            let missing: std::collections::HashSet<Option<String>> = open_calls(kind, items).into_iter().collect();
+            let mut added = 0usize;
+            let mut out: Vec<Value> = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(item.clone());
+                if item.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(calls) = item.get("tool_calls").and_then(Value::as_array) {
+                        for c in calls {
+                            let id = c.get("id").and_then(Value::as_str).map(String::from);
+                            if missing.contains(&id) {
+                                out.push(json!({"role": "tool", "tool_call_id": id, "content": text}));
+                                added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            *items = out;
+            added
+        }
+        ProviderKind::Anthropic => {
+            let missing: std::collections::HashSet<Option<String>> = open_calls(kind, items).into_iter().collect();
+            let mut added = 0usize;
+            let mut out: Vec<Value> = Vec::with_capacity(items.len());
+            for item in items.iter() {
+                out.push(item.clone());
+                if item.get("role").and_then(Value::as_str) == Some("assistant") {
+                    if let Some(blocks) = item.get("content").and_then(Value::as_array) {
+                        let results: Vec<Value> = blocks
+                            .iter()
+                            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                            .map(|b| b.get("id").and_then(Value::as_str).map(String::from))
+                            .filter(|id| missing.contains(id))
+                            .map(|id| json!({"type": "tool_result", "tool_use_id": id, "content": text, "is_error": true}))
+                            .collect();
+                        added += results.len();
+                        if !results.is_empty() {
+                            out.push(json!({"role": "user", "content": results}));
+                        }
+                    }
+                }
+            }
+            *items = out;
+            added
+        }
+    }
+}
+
 pub fn sendable(kind: ProviderKind, items: &[Value]) -> Vec<Value> {
     items
         .iter()

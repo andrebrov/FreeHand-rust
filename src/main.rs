@@ -273,7 +273,9 @@ impl AgentExtras for Agent {
 
     fn run_with_task(&mut self, task: &str) -> anyhow::Result<(String, String)> {
         let _ = self.start();
-        let (status, summary) = self.run_turn(false, Some(task));
+        self.items.push(freehand::provider::user(self.provider, task));
+        self.save_transcript(true);
+        let (status, summary) = self.run_turn(false);
         self.finish(&status, &summary);
         Ok((status, summary))
     }
@@ -334,7 +336,13 @@ fn interactive(mut agent: Agent) -> anyhow::Result<()> {
             }
             continue;
         }
-        let (status, summary) = agent.submit(text);
+        let (status, summary) = match agent.submit(text, vec![], true) {
+            Ok(pair) => pair,
+            Err(busy) => {
+                eprintln!("[harness] {busy}");
+                continue;
+            }
+        };
         println!("{summary}");
         if status == "error" {
             eprintln!("[harness] {summary}");

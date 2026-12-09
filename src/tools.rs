@@ -117,6 +117,7 @@ pub fn bash(
     env: BTreeMap<String, String>,
     outfile: &Path,
     max_chars: usize,
+    cancel: Option<&std::sync::Arc<crate::agent::CancelState>>,
 ) -> Result<BashResult> {
     fs::create_dir_all(cwd)?;
     if let Some(parent) = outfile.parent() {
@@ -139,13 +140,17 @@ pub fn bash(
     }
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
+    if let Some(c) = cancel {
+        c.set_pid(Some(pid));
+    }
     let started = Instant::now();
     let mut killed = false;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;
         }
-        if started.elapsed() >= Duration::from_secs(timeout_s) {
+        let cancelled = cancel.map(|c| c.is_set()).unwrap_or(false);
+        if cancelled || started.elapsed() >= Duration::from_secs(timeout_s) {
             killed = true;
             #[cfg(unix)]
             unsafe {
@@ -157,6 +162,9 @@ pub fn bash(
         }
         std::thread::sleep(Duration::from_millis(20));
     };
+    if let Some(c) = cancel {
+        c.clear_pid(pid);
+    }
     let duration_s = started.elapsed().as_secs_f64();
     let size = fs::metadata(outfile)?.len() as usize;
     let raw = if size <= 4_000_000 {

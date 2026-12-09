@@ -1,7 +1,7 @@
 use crate::config::{self, Config};
 use crate::config::Pricing;
 use crate::pricing::{self, Usage};
-use crate::provider::{self, Call, ProviderError, ProviderKind};
+use crate::provider::{self, ProviderError, ProviderKind};
 use crate::session;
 use crate::tools;
 use crate::util;
@@ -12,7 +12,142 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
+const RETRY_DELAY_S: f64 = 0.2;
+const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
+
+/// The turn was stopped from another thread (`cancel()`): raised through the running call, the tool, and
+/// the backoff sleep, and turned into the "cancelled" status at the loop's edge. Upstream raises it out
+/// of `submit()`; the Controller's cancelled path (`interrupted()`) is the same either way.
+#[derive(Debug)]
+pub struct Cancelled;
+
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "cancelled")
+    }
+}
+
+impl std::error::Error for Cancelled {}
+
+/// Another Freehand process holds this session's lock and is running its turn.
+#[derive(Debug)]
+pub struct SessionBusy(pub String);
+
+impl std::fmt::Display for SessionBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::error::Error for SessionBusy {}
+
+/// The cancel flag and the running command's process group, shared with whoever stops the turn
+/// (upstream's `_cancel` event + `_proc` under `_cancel_lock`). `cancel()` sets the flag and kills the
+/// registered group; a command registering after the flag is set is killed at once. Cutting an in-flight
+/// model response is upstream's socket abort, which the buffered provider here cannot do: the flag is
+/// honored at the next step instead.
+pub struct CancelState {
+    flag: AtomicBool,
+    pid: Mutex<Option<i32>>,
+}
+
+impl CancelState {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self { flag: AtomicBool::new(false), pid: Mutex::new(None) })
+    }
+
+    pub fn is_set(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    pub fn clear(&self) {
+        self.flag.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.kill_proc();
+    }
+
+    pub fn set_pid(&self, pid: Option<i32>) {
+        *self.pid.lock().unwrap() = pid;
+        if pid.is_some() && self.is_set() {
+            self.kill_proc();
+        }
+    }
+
+    pub fn clear_pid(&self, pid: i32) {
+        let mut slot = self.pid.lock().unwrap();
+        if *slot == Some(pid) {
+            *slot = None;
+        }
+    }
+
+    pub fn kill_proc(&self) {
+        let pid = *self.pid.lock().unwrap();
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+}
+
+/// Sees what the agent does, for a display: model calls, tools, retries, edits, logs (upstream `observer`).
+pub type Observer = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// The session lock: held for one `submit()`/`run()`, so two Freehand processes (terminal and browser)
+/// cannot run a turn of the same session at once. Upstream's `_session_lock`.
+pub struct SessionLock {
+    file: Option<fs::File>,
+}
+
+impl SessionLock {
+    pub fn acquire(state_dir: &Path) -> Result<Self, SessionBusy> {
+        let _ = fs::create_dir_all(state_dir);
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(state_dir.join("session.lock"))
+            .map_err(|e| SessionBusy(format!("could not open the session lock: {e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc != 0 {
+                let name = state_dir
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                return Err(SessionBusy(format!(
+                    "session {name} is already running in another Freehand process"
+                )));
+            }
+        }
+        Ok(Self { file: Some(file) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for SessionLock {
+    fn drop(&mut self) {
+        if let Some(file) = &self.file {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,6 +249,12 @@ pub struct Agent {
     pub max_turns_override: Option<u64>,
     pub pre_bash_hook: Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     pub post_bash_hook: Option<std::sync::Arc<dyn Fn(&str, i32, f64) + Send + Sync>>,
+    pub observer: Option<Observer>,
+    pub cancel_state: Arc<CancelState>,
+    pub inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
+    pub steerable: bool,
+    pub tools_gate: Option<Arc<AtomicBool>>,
+    pub log_to_stderr: bool,
 }
 
 impl Agent {
@@ -146,7 +287,121 @@ impl Agent {
             max_turns_override: None,
             pre_bash_hook: None,
             post_bash_hook: None,
+            observer: None,
+            cancel_state: CancelState::new(),
+            inbox: Arc::new(Mutex::new(vec![])),
+            steerable: false,
+            tools_gate: None,
+            log_to_stderr: true,
         }
+    }
+
+    /// Tell the display what just happened; a display's problem must never stop the agent.
+    pub fn observe(&self, kind: &str, data: Value) {
+        if let Some(observer) = &self.observer {
+            observer(kind, data);
+        }
+    }
+
+    // ---- control from another thread (interactive UI) ------------------------------------------------------------ #
+
+    pub fn reset_cancel(&self) {
+        self.cancel_state.clear();
+    }
+
+    /// Stop the running turn: kill the running command; the flag is checked at every step of the loop.
+    pub fn cancel(&self) {
+        self.cancel_state.set();
+    }
+
+    pub fn check_cancel(&self) -> std::result::Result<(), Cancelled> {
+        if self.cancel_state.is_set() {
+            Err(Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn sleep(&self, seconds: f64) -> std::result::Result<(), Cancelled> {
+        let deadline = Instant::now() + Duration::from_secs_f64(seconds.max(0.0));
+        loop {
+            self.check_cancel()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(());
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        }
+    }
+
+    /// Keep a whole message for the next model call, with its image parts. Only text-only messages use the
+    /// live steering transport upstream; the buffered provider here has none, so everything waits in the
+    /// inbox for the next step of the loop.
+    pub fn queue_message(&self, text: &str, images: Vec<Value>) {
+        self.inbox.lock().unwrap().push((text.to_string(), images));
+    }
+
+    /// Messages the running response took in mid-turn: out of the inbox, into the journal where they went in.
+    pub fn steered(&self, texts: Vec<String>) {
+        {
+            let mut inbox = self.inbox.lock().unwrap();
+            for text in &texts {
+                if let Some(pos) = inbox.iter().position(|(t, parts)| t == text && parts.is_empty()) {
+                    inbox.remove(pos);
+                }
+            }
+        }
+        for text in &texts {
+            self.journal("user", json!({"text": text, "queued": true, "steered": true}));
+            self.observe("delivered", json!({"text": text, "steered": true}));
+        }
+    }
+
+    /// Take back the latest matching queued message. False when it was already delivered (or may already
+    /// have been taken by the live transport, which the buffered provider does not have).
+    pub fn unqueue(&self, text: &str) -> bool {
+        let mut inbox = self.inbox.lock().unwrap();
+        match inbox.iter().rposition(|(t, _)| t == text) {
+            Some(pos) => {
+                inbox.remove(pos);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Take queued messages with their image parts, in delivery order.
+    pub fn take_pending(&self, limit: Option<usize>) -> Vec<(String, Vec<Value>)> {
+        let mut inbox = self.inbox.lock().unwrap();
+        let n = limit.map(|l| l.min(inbox.len())).unwrap_or(inbox.len());
+        inbox.drain(..n).collect()
+    }
+
+    pub fn take_inbox(&self) -> Vec<String> {
+        self.take_pending(None).into_iter().map(|(t, _)| t).collect()
+    }
+
+    /// Between turns: take up what another Freehand process did with this session since this one last
+    /// saved it (its transcript and, with it, its hash in meta.json).
+    pub fn sync(&mut self) -> bool {
+        let disk = util::read_json(&self.state_dir.join("meta.json")).ok().flatten();
+        let theirs = disk
+            .as_ref()
+            .and_then(|d| d.get("transcript_sha"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string());
+        let Some(theirs) = theirs else { return false };
+        if theirs == self.transcript_sha {
+            return false;
+        }
+        match fs::read(self.h.join("transcript.json")) {
+            Ok(raw) if util::sha(&raw) == theirs => {}
+            _ => return false,
+        }
+        self.load_state();
+        self.context_est = None;
+        true
     }
 
     pub fn load_config(&mut self) {
@@ -272,14 +527,22 @@ impl Agent {
         self.context_est = t1;
         self.items = items.clone();
         self.items.extend(tail.clone());
+        let bytes_before = self.saved_bytes;
         self.transcript_sha = util::sha(&raw);
         self.saved_bytes = raw.len();
         self.edited_pending = true;
         self.meta.transcript_edits += 1;
         self.journal("transcript_edit", json!({
             "when": when, "items_before": before, "items_after": items.len(), "tail": tail.len(),
-            "bytes_before": self.saved_bytes, "bytes_after": raw.len(),
+            "bytes_before": bytes_before, "bytes_after": raw.len(),
             "tokens_before": t0, "tokens_after_est": t1,
+            "images_before": Value::Null, "images_after": Value::Null, "viewed": Value::Null,
+        }));
+        self.observe("transcript_edit", json!({
+            "when": when, "before": before, "after": items.len(),
+            "bytes_before": bytes_before, "bytes_after": raw.len(),
+            "tokens_before": t0, "tokens_after_est": t1,
+            "images_before": Value::Null, "images_after": Value::Null, "viewed": Value::Null,
         }));
         let kept = if tail.is_empty() { String::new() } else { format!("; the {} items of the current turn were appended after them", tail.len()) };
         self.notes.push(format!("[harness] loaded your edited transcript.json ({before} -> {} items{kept}).", items.len()));
@@ -298,41 +561,21 @@ impl Agent {
     }
 
     pub fn repair_tool_pairs(&mut self) -> usize {
-        match self.provider {
-            ProviderKind::Responses => {
-                let answered: std::collections::HashSet<String> = self
-                    .items
-                    .iter()
-                    .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call_output"))
-                    .filter_map(|i| i.get("call_id").and_then(Value::as_str).map(String::from))
-                    .collect();
-                let missing: Vec<Option<String>> = self
-                    .items
-                    .iter()
-                    .filter(|i| i.get("type").and_then(Value::as_str) == Some("function_call"))
-                    .map(|i| i.get("call_id").and_then(Value::as_str).map(String::from))
-                    .filter(|id| !id.as_ref().map(|s| answered.contains(s)).unwrap_or(false))
-                    .collect();
-                for call_id in &missing {
-                    self.items.push(provider::tool_result(self.provider, call_id.as_deref(), "[harness] this tool call has no result: the agent process stopped before it returned"));
-                }
-                if !missing.is_empty() {
-                    self.notes.push(format!("[harness] {} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed.", missing.len()));
-                    self.save_transcript(true);
-                    self.save_meta();
-                }
-                missing.len()
-            }
-            ProviderKind::Anthropic => 0,
-            ProviderKind::Chat => 0,
+        let added = provider::pair_calls(self.provider, &mut self.items, NO_RESULT);
+        if added > 0 {
+            self.notes.push(format!("[harness] {added} tool call(s) had no result because the agent process stopped before they returned; each got an error result. Re-run them if still needed."));
+            self.journal("tool_result_repair", json!({"added": added}));
+            self.save_transcript(true);
+            self.save_meta();
         }
+        added
     }
 
     pub fn journal(&self, kind: &str, fields: Value) {
         let mut entry = serde_json::Map::new();
-        entry.insert("t".into(), json!(util::now()));
-        entry.insert("kind".into(), json!(kind));
+        entry.insert("ts".into(), json!((util::now() * 1000.0).round() / 1000.0));
         entry.insert("turn".into(), json!(self.meta.turn));
+        entry.insert("kind".into(), json!(kind));
         if let Some(obj) = fields.as_object() {
             for (k, v) in obj {
                 entry.insert(k.clone(), v.clone());
@@ -370,8 +613,17 @@ impl Agent {
         self.log(&format!("finished: {status} after {} turns, ${:.2}", self.meta.turn, self.meta.cost_usd));
     }
 
-    pub fn log(&self, line: &str) {
-        eprintln!("[harness] {line}");
+    pub fn log(&self, msg: &str) {
+        let line = format!("{} {msg}", chrono::Local::now().format("%H:%M:%S"));
+        let _ = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.log_dir.join("harness.log"))
+            .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{line}\n").as_bytes()));
+        if self.log_to_stderr {
+            eprintln!("{line}");
+        }
+        self.observe("log", json!({"message": msg}));
     }
 
     pub fn account(&mut self, response: &Value, latency_s: f64) {
@@ -406,14 +658,50 @@ impl Agent {
         }));
     }
 
+    /// Wait before retrying a failed model call (upstream `_backoff`): say so, show the display a retry
+    /// event, then sleep — cancellable. False when the configured retry budget is spent.
+    fn backoff(
+        &mut self,
+        wait: f64,
+        reason: &str,
+        status: Option<u16>,
+        detail: &str,
+        layer: &str,
+        max_retries: Option<u64>,
+        attempt: u64,
+        waited: &mut f64,
+    ) -> std::result::Result<bool, Cancelled> {
+        if let Some(budget) = self.cfg.retry_budget_s {
+            if *waited + wait > budget {
+                return Ok(false);
+            }
+        }
+        self.log(&format!("model call failed ({reason}); retrying in {wait}s ({layer} retry {})", attempt + 1));
+        self.observe("retry", json!({
+            "reason": reason, "status": status, "wait_s": wait, "attempt": attempt + 1,
+            "detail": detail.chars().take(2000).collect::<String>(), "layer": layer,
+            "max_retries": max_retries, "retry_at": util::now() + wait,
+            "waiting_for_network": layer == "connection",
+        }));
+        self.sleep(wait)?;
+        *waited += wait;
+        if status == Some(429) || status.map(|s| s >= 500).unwrap_or(false) {
+            self.meta.throttle_waits += 1;
+            self.meta.throttle_wait_s += wait;
+        }
+        Ok(true)
+    }
+
     pub fn call_model(&mut self) -> Result<Value> {
         let plan = self.cfg.auth == "chatgpt";
         let body = provider::request_body(self.provider, &self.cfg, &self.prompt, &self.items, &self.meta.session_id, plan);
         let key = self.api_key_override.clone().or_else(|| provider::api_key(&self.cfg));
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut retries = 0u32;
         let mut connection_retries = 0u32;
+        let mut waited = 0.0f64;
         loop {
+            self.check_cancel()?;
             match provider::send(self.provider, &self.cfg, &self.meta.session_id, key.as_deref(), plan, &body) {
                 Ok(response) => {
                     let latency = started.elapsed().as_secs_f64();
@@ -423,19 +711,22 @@ impl Agent {
                     return Ok(response);
                 }
                 Err(e) => {
+                    if e.downcast_ref::<Cancelled>().is_some() {
+                        return Err(e);
+                    }
                     let text = e.to_string();
-                    let (status, retry_after, retryable) = if let Some(pe) = e.downcast_ref::<ProviderError>() {
+                    let (status, retry_after, retryable, detail) = if let Some(pe) = e.downcast_ref::<ProviderError>() {
                         match pe {
-                            ProviderError::Http { status, retry_after, body } => (*status, *retry_after, retryable_status(*status, body)),
-                            ProviderError::Stream { code, .. } => {
+                            ProviderError::Http { status, retry_after, body } => (*status, *retry_after, retryable_status(*status, body), body.clone()),
+                            ProviderError::Stream { code, body } => {
                                 let retryable = !matches!(code.as_str(), "context_length_exceeded" | "invalid_request_error");
-                                (200, None, retryable)
+                                (200, None, retryable, body.clone())
                             }
-                            ProviderError::Interrupted(_) => (200, None, true),
-                            ProviderError::Unsupported(_) => (400, None, false),
+                            ProviderError::Interrupted(_) => (200, None, true, text.clone()),
+                            ProviderError::Unsupported(_) => (400, None, false, text.clone()),
                         }
                     } else {
-                        (0, None, true)
+                        (0, None, true, text.clone())
                     };
                     if !retryable {
                         return Err(e);
@@ -445,35 +736,51 @@ impl Agent {
                     }
                     let is_connection = status == 0;
                     if is_connection && self.cfg.unbounded_connection_retries {
-                        let wait = (5.0 * 2f64.powi(connection_retries.min(4) as i32)).min(60.0);
+                        let wait = (CONNECTION_RETRY_DELAY_S * 2f64.powi(connection_retries.min(4) as i32)).min(60.0);
+                        if !self.backoff(wait, &text, None, &detail, "connection", None, connection_retries as u64, &mut waited)? {
+                            return Err(e);
+                        }
                         connection_retries += 1;
-                        self.meta.throttle_waits += 1;
-                        self.meta.throttle_wait_s += wait;
-                        std::thread::sleep(Duration::from_secs_f64(wait));
                         continue;
                     }
                     if retries >= self.cfg.stream_max_retries {
                         return Err(e);
                     }
                     let wait = retry_after.unwrap_or_else(|| (1.0 * 2f64.powi(retries.min(5) as i32)).min(10.0));
+                    if !self.backoff(wait, &text, Some(status), &detail, "stream", Some(self.cfg.stream_max_retries as u64), retries as u64, &mut waited)? {
+                        return Err(e);
+                    }
                     retries += 1;
-                    self.meta.throttle_waits += 1;
-                    self.meta.throttle_wait_s += wait;
-                    eprintln!("[harness] {text}; retrying in {wait:.1}s ({retries}/{})", self.cfg.stream_max_retries);
-                    std::thread::sleep(Duration::from_secs_f64(wait));
                 }
             }
         }
     }
 
     fn tool_bash(&mut self, args: &Value, k: usize) -> Result<String> {
-        let command = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
-        let timeout = match args.get("timeout_s") {
-            Some(Value::Number(n)) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)),
-            Some(Value::String(s)) => s.parse::<u64>().ok(),
-            _ => None,
+        if let Some(gate) = &self.tools_gate {
+            while !gate.load(Ordering::SeqCst) {
+                self.check_cancel()?;
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
-        .unwrap_or(self.cfg.bash_timeout_s);
+        let command = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+        let raw_timeout = args.get("timeout_s").cloned().unwrap_or(Value::Null);
+        let timeout: u64 = if raw_timeout.is_null() {
+            self.cfg.bash_timeout_s
+        } else {
+            let parsed = match &raw_timeout {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            };
+            match parsed {
+                Some(f) if f.is_finite() => f as u64,
+                _ => {
+                    let shown: String = crate::export::py_json_dumps_utf8(&raw_timeout).chars().take(200).collect();
+                    return Ok(format!("bash: timeout_s must be a number of seconds, got {shown}; the command was not run"));
+                }
+            }
+        };
         if timeout < 1 || timeout > 86400 {
             return Ok(format!("bash: timeout_s must be between 1 and 86400 seconds, got {timeout}; the command was not run"));
         }
@@ -489,7 +796,8 @@ impl Agent {
         let filtered = tools::filter_env(&env, self.cfg.shell_environment_policy.as_ref());
         env = filtered;
         env.insert("FREEHAND_SESSION".into(), self.h.display().to_string());
-        let result = tools::bash(&command, timeout, Path::new(&cwd), env, &outfile, self.cfg.tool_output_max_chars)?;
+        let result = tools::bash(&command, timeout, Path::new(&cwd), env, &outfile, self.cfg.tool_output_max_chars, Some(&self.cancel_state))?;
+        self.check_cancel()?; // cancel() killed it: the turn ends, the output is not shown to the model
         // post_bash hook: observational only
         if let Some(hook) = &self.post_bash_hook {
             hook(&command, result.exit_code, result.duration_s);
@@ -502,10 +810,8 @@ impl Agent {
         Ok(result.text)
     }
 
-    pub fn run_turn(&mut self, interactive: bool, submission: Option<&str>) -> (String, String) {
-        if let Some(text) = submission {
-            self.items.push(provider::user(self.provider, text));
-        }
+    pub fn run_turn(&mut self, interactive: bool) -> (String, String) {
+        // Keep session-wide turn numbers while giving each run its own loop budget.
         let start_turn = self.meta.turn;
         let mut empty_replies = 0u32;
         loop {
@@ -517,13 +823,24 @@ impl Agent {
                     return ("stopped_max_cost".into(), format!("max_cost_usd={limit} reached"));
                 }
             }
+            if self.check_cancel().is_err() {
+                return ("cancelled".into(), String::new());
+            }
             self.load_transcript_if_edited("before the call");
             self.flush_notes();
+            for (text, images) in self.take_pending(None) {
+                self.items.push(provider::user_parts(self.provider, &text, &images));
+                self.journal("user", json!({"text": text, "queued": true, "images": images.len()}));
+                self.observe("delivered", json!({"text": text, "images": images}));
+            }
             self.meta.turn += 1;
-            self.log(&format!("calling {} (turn {})", self.cfg.model, self.meta.turn));
+            self.observe("model_call", json!({"turn": self.meta.turn, "items": self.items.len()}));
             let response = match self.call_model() {
                 Ok(resp) => resp,
                 Err(e) => {
+                    if e.downcast_ref::<Cancelled>().is_some() {
+                        return ("cancelled".into(), String::new());
+                    }
                     let summary = self.failure_text(&e);
                     if let Some(pe) = e.downcast_ref::<ProviderError>() {
                         match pe {
@@ -553,7 +870,16 @@ impl Agent {
                 if empty_replies >= 3 {
                     return ("error".into(), "the model returned no assistant text or tool calls in 3 consecutive responses; no final answer was received".into());
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                self.log(&format!("model returned no assistant text or tool calls; retrying in {RETRY_DELAY_S}s ({empty_replies}/2)"));
+                self.observe("retry", json!({
+                    "reason": "the model sent an empty reply", "status": Value::Null,
+                    "wait_s": RETRY_DELAY_S, "attempt": empty_replies, "max_retries": 2,
+                    "layer": "empty", "retry_at": util::now() + RETRY_DELAY_S,
+                    "waiting_for_network": false,
+                }));
+                if self.sleep(RETRY_DELAY_S).is_err() {
+                    return ("cancelled".into(), String::new());
+                }
                 continue;
             }
             empty_replies = 0;
@@ -564,11 +890,50 @@ impl Agent {
             if !reply.is_empty() {
                 self.journal("assistant", json!({"text": reply}));
             }
-            for (k, call) in calls.iter().enumerate() {
-                let result = self.execute_call(call, k + 1);
+            for (idx, call) in calls.iter().enumerate() {
+                let k = idx + 1;
+                if self.check_cancel().is_err() {
+                    return ("cancelled".into(), String::new());
+                }
+                let name = call.name.clone().unwrap_or_default();
+                let (args, mut result): (Value, Option<String>) = match serde_json::from_str::<Value>(&call.arguments) {
+                    Ok(v) => (v, None),
+                    Err(e) => (json!({}), Some(format!("{name}: arguments are not valid JSON ({e})"))),
+                };
+                if result.is_none() {
+                    if let Err(msg) = tools::validate_args(&name, &args) {
+                        result = Some(msg);
+                    }
+                }
                 self.meta.tool_calls += 1;
+                self.journal("tool_call", json!({"tool": name, "args": crate::export::py_json_dumps_utf8(&args)}));
+                let output = if name == "bash" && result.is_none() {
+                    json!(self.out_dir.join(format!("t{:03}_c{}.txt", self.meta.turn, k)).display().to_string())
+                } else {
+                    Value::Null
+                };
+                self.observe("tool_start", json!({"name": name, "args": args, "output": output}));
+                if result.is_none() {
+                    result = Some(match name.as_str() {
+                        "bash" => match self.tool_bash(&args, k) {
+                            Ok(r) => r,
+                            Err(e) if e.downcast_ref::<Cancelled>().is_some() => {
+                                return ("cancelled".into(), String::new());
+                            }
+                            Err(e) => {
+                                let r = format!("{name}: the tool call failed ({e})");
+                                self.journal("tool_error", json!({"tool": name, "error": r.chars().take(3000).collect::<String>()}));
+                                r
+                            }
+                        },
+                        _ => format!("unknown tool {name}"),
+                    });
+                }
+                let result = result.unwrap();
+                let result_chars = result.chars().count();
                 self.items.push(provider::tool_result(self.provider, call.call_id.as_deref(), &result));
-                self.log(&format!("tool {} -> {} chars", call.name.as_deref().unwrap_or("unknown"), result.chars().count()));
+                self.observe("tool_end", json!({"name": name, "args": args, "result": result}));
+                self.log(&format!("tool {name} -> {result_chars} chars"));
             }
             self.load_transcript_if_edited("mid-turn");
             self.flush_notes();
@@ -588,34 +953,12 @@ impl Agent {
         }
     }
 
-    fn execute_call(&mut self, call: &Call, k: usize) -> String {
-        let name = call.name.as_deref().unwrap_or("");
-        let args: Value = match serde_json::from_str(&call.arguments) {
-            Ok(v) => v,
-            Err(e) => {
-                let result = format!("{name}: arguments are not valid JSON ({e})");
-                self.journal("tool_call", json!({"tool": name, "args": {}}));
-                return result;
-            }
-        };
-        self.journal("tool_call", json!({"tool": name, "args": args}));
-        if let Err(e) = tools::validate_args(name, &args) {
-            return e;
-        }
-        match name {
-            "bash" => match self.tool_bash(&args, k) {
-                Ok(result) => result,
-                Err(e) => format!("bash: the tool call failed ({e})"),
-            },
-            _ => format!("unknown tool {name}"),
-        }
-    }
-
     fn failure_text(&self, error: &anyhow::Error) -> String {
         format!("model call failed: {error}")
     }
 
     pub fn run(&mut self) -> Result<i32> {
+        let _lock = SessionLock::acquire(&self.state_dir)?;
         let resumed = self.start();
         if !resumed {
             let task = fs::read_to_string(self.h.join("task.md")).unwrap_or_else(|_| "No task given.".into());
@@ -625,18 +968,70 @@ impl Agent {
         } else {
             self.log(&format!("resumed at turn {} ({} items)", self.meta.turn, self.items.len()));
         }
-        let (status, summary) = self.run_turn(false, None);
+        let (status, summary) = self.run_turn(false);
         let code = if status == "error" || status == "stopped_usage_limit" { 1 } else { 0 };
         self.finish(&status, &summary);
         Ok(code)
     }
 
-    pub fn submit(&mut self, text: &str) -> (String, String) {
-        let (status, summary) = self.run_turn(true, Some(text));
+    /// Interactive, between turns: something the person shares without asking for a turn (e.g. `!command`).
+    pub fn add_user_context(&mut self, text: &str) {
+        self.load_transcript_if_edited("between turns");
+        self.items.push(provider::user(self.provider, text));
+        self.journal("user", json!({"text": text, "context_only": true}));
+        self.save_transcript(true);
+    }
+
+    /// Interactive: add the person's message (and any images) and run one turn. Returns (status, summary or
+    /// reply text); status "cancelled" when stopped from another thread (upstream raises `Cancelled`).
+    pub fn submit(&mut self, text: &str, images: Vec<Value>, clear_cancel: bool) -> std::result::Result<(String, String), SessionBusy> {
+        let _lock = SessionLock::acquire(&self.state_dir)?;
+        if clear_cancel {
+            self.reset_cancel();
+        }
+        if self.check_cancel().is_err() {
+            return Ok(("cancelled".into(), String::new()));
+        }
+        self.sync();
+        self.load_transcript_if_edited("between turns");
+        self.flush_notes();
+        self.items.push(provider::user_parts(self.provider, text, &images));
+        self.journal("user", json!({"text": text, "images": images.len()}));
+        self.meta.status = "running".into();
+        self.save_transcript(true);
+        let (status, summary) = self.run_turn(true);
+        let replied = status == "replied" || status == "done";
+        self.meta.status = if replied { "idle".into() } else { status.clone() };
+        self.meta.finish_summary = if replied { None } else { Some(summary.clone()) };
+        if status == "error" {
+            self.journal("turn_end", json!({"status": status, "summary": summary}));
+        }
+        self.save_meta();
+        Ok((status, summary))
+    }
+
+    /// The person stopped the turn. Close tool calls left without a result so the transcript stays valid.
+    pub fn interrupted(&mut self) {
+        for call_id in provider::open_calls(self.provider, &self.items) {
+            let item = provider::tool_result(self.provider, call_id.as_deref(), "[interrupted by the user before this finished]");
+            self.items.push(item);
+        }
+        self.notes.push("[harness] the user interrupted your previous turn.".into());
+        self.journal("interrupt", json!({}));
         self.meta.status = "idle".into();
+        self.reset_cancel();
         self.save_transcript(true);
         self.save_meta();
-        (status, summary)
+    }
+
+    /// Move the session to another API's transcript format. The cross-provider transcript conversion
+    /// (`providers.convert`) is not ported yet, so this fails the way upstream does for a pair it cannot
+    /// convert; the Controller turns that into the message the person sees.
+    pub fn switch_api(&mut self, _model: &str, provider: &str, _settings: &Value) -> std::result::Result<(), String> {
+        Err(format!(
+            "a session cannot move from {} to {provider}; start a new one with /new",
+            self.provider.name()
+        ))
     }
 }
 
