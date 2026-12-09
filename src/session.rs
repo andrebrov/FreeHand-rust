@@ -112,6 +112,7 @@ pub fn write_settings(data: &Value) -> Result<()> {
 pub fn save_setting(key: &str, value: Value) -> Result<()> {
     let mut data = read_settings()?;
     data[key] = value;
+    sync_connection(&mut data);
     write_settings(&data)
 }
 
@@ -1152,6 +1153,340 @@ pub fn create(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, 
     Ok(d)
 }
 
+/// Write JSON through a temporary file, so an interrupted write leaves the old file (upstream
+/// `_atomic_write_json`; `util::write_json` is already tmp+rename).
+pub fn atomic_write_json(path: &Path, data: &Value) -> Result<()> {
+    util::write_json(path, data)?;
+    Ok(())
+}
+
+/// Set a session-level setting in the person's settings — unless the active connection changed under
+/// them, in which case their newer choice stays (upstream `save_session_setting`).
+pub fn save_session_setting(config: &Value, key: &str, value: Value) -> Result<()> {
+    let mut data = read_settings()?;
+    let active = data.get("active_connection").cloned();
+    if let Some(active) = &active {
+        if active.as_str().is_some() && config.get("connection_id") != Some(active) {
+            return Ok(());
+        }
+    }
+    if config.get("gateway") != data.get("gateway") {
+        return Ok(());
+    }
+    if config.get("gateway").is_none_or(Value::is_null) {
+        if crate::connections::identity(config) != crate::connections::identity(&data) {
+            return Ok(());
+        }
+    }
+    data[key] = value;
+    sync_connection(&mut data);
+    write_settings(&data)
+}
+
+/// The selected folder, not the working directory; older sessions were always started in a project.
+pub fn project_path(info: &Value) -> Option<String> {
+    info.get("project")
+        .or_else(|| info.get("cwd"))
+        .and_then(Value::as_str)
+        .map(|s| s.to_string())
+}
+
+const PROJECT_FILES: [&str; 2] = ["AGENTS.md", "CLAUDE.md"];
+
+/// AGENTS.md (or CLAUDE.md) from the repository root down to cwd, outermost first.
+pub fn project_files(cwd: &Path) -> Vec<PathBuf> {
+    let resolved = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let root = git_root(&resolved).unwrap_or_else(|| resolved.clone());
+    let mut dirs: Vec<PathBuf> = vec![resolved.clone()];
+    let mut cur = resolved.parent().map(|p| p.to_path_buf());
+    while let Some(dir) = cur {
+        let stop_root = dir == root;
+        dirs.push(dir.clone());
+        if stop_root {
+            break;
+        }
+        cur = dir.parent().map(|p| p.to_path_buf());
+    }
+    // dirs above the root are only walked when the root is an ancestor; keep root..cwd inclusive.
+    let mut found = Vec::new();
+    for d in dirs.iter().rev() {
+        for name in PROJECT_FILES {
+            let candidate = d.join(name);
+            if candidate.is_file() {
+                found.push(candidate);
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// The person's own instructions for every session: AGENTS.md in $FREEHAND_HOME.
+pub fn user_file() -> Option<PathBuf> {
+    let f = config::home().join("AGENTS.md");
+    if f.is_file() {
+        Some(f)
+    } else {
+        None
+    }
+}
+
+pub fn environment(cwd: &Path) -> String {
+    let os_name = match std::env::consts::OS {
+        "macos" => {
+            let version = std::process::Command::new("sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            if version.is_empty() {
+                "macOS".to_string()
+            } else {
+                format!("macOS {version}")
+            }
+        }
+        other => other.to_string(),
+    };
+    let shell = std::env::var("SHELL")
+        .ok()
+        .and_then(|s| Path::new(&s).file_name().map(|n| n.to_string_lossy().into_owned()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "sh".into());
+    let mut lines = vec![
+        format!("cwd: {}", cwd.display()),
+        format!("os: {os_name} ({})", std::env::consts::ARCH),
+        format!("shell: {shell} (commands run in bash -lc)"),
+        format!("date: {}", chrono::Local::now().format("%Y-%m-%d")),
+    ];
+    if let Some(root) = git_root(cwd) {
+        lines.push(format!("git repository: {}", root.display()));
+    }
+    lines.join("\n")
+}
+
+/// Environment and instructions, sent once at the start of a session as part of the first message:
+/// the person's own AGENTS.md, the project's, where the skills are, and which MCP servers there are.
+/// *project* is False in a folder the person does not trust, whose AGENTS.md and skills are then left out.
+pub fn context_block(cwd: &Path, project: bool, mcp_names: Option<&[String]>) -> String {
+    let max_chars = 40_000usize;
+    let mut parts: Vec<String> = vec![format!("<environment>\n{}\n</environment>", environment(cwd))];
+    let mut files: Vec<(PathBuf, &str)> = vec![];
+    if let Some(mine) = user_file() {
+        files.push((mine, "user_instructions"));
+    }
+    if project {
+        for f in project_files(cwd) {
+            files.push((f, "project_instructions"));
+        }
+    }
+    for (f, tag) in files {
+        let mut text = fs::read_to_string(&f).unwrap_or_else(|_| String::from_utf8_lossy(&fs::read(&f).unwrap_or_default()).into_owned());
+        if text.chars().count() > max_chars {
+            let kept: String = text.chars().take(max_chars).collect();
+            text = format!("{kept}\n…[truncated; full file: {}]", f.display());
+        }
+        parts.push(format!("<{tag} path=\"{}\">\n{}\n</{tag}>", f.display(), text.trim()));
+    }
+    let all_skills = skills(cwd, project);
+    let listed: Vec<&Skill> = all_skills.iter().filter(|s| s.model_invocation).collect();
+    if !listed.is_empty() {
+        let rows: Vec<String> = listed
+            .iter()
+            .map(|s| format!("- {}: {} ({})", s.name, s.description, s.path))
+            .collect();
+        parts.push(format!(
+            "<skills>\nInstructions the person keeps for particular kinds of task, one file each. Read a file when your task matches its description.\n{}\n</skills>",
+            rows.join("\n")
+        ));
+    }
+    let names: Vec<String> = match mcp_names {
+        Some(names) => names.to_vec(),
+        None => crate::mcp::servers(&load_settings()).into_iter().map(|(name, _)| name).collect(),
+    };
+    if !names.is_empty() {
+        parts.push(crate::mcp::note(&names, &format!("{} mcp", own_command())));
+    }
+    format!("<context>\n{}\n</context>\n\n", parts.join("\n"))
+}
+
+/// Why a session with this config has nothing to sign its requests with, in words for the person. None
+/// when it has, and for any service but the two public ones: a gateway or a local server may need no
+/// key at all. (Copilot deviation: the Python SDK availability check has no Rust counterpart — the
+/// bridge is a pure-logic port — so it reads as signed in exactly when its token is present.)
+pub fn credentials_problem(cfg: &Value) -> Option<String> {
+    let name = cfg.get("provider").and_then(Value::as_str).unwrap_or(provider::RESPONSES).to_string();
+    let prov = provider::get(&name);
+    if name == provider::COPILOT {
+        let env = cfg.get("api_key_env").and_then(Value::as_str).unwrap_or(prov.api_key_env);
+        return if saved_api_key(Some(env)).is_some() {
+            None
+        } else {
+            Some("Not signed in with GitHub Copilot. Run `freehand login copilot`.".into())
+        };
+    }
+    let mode = cfg.get("auth").and_then(Value::as_str).unwrap_or("auto");
+    let env = cfg.get("api_key_env").and_then(Value::as_str).unwrap_or(prov.api_key_env);
+    if mode == "google" {
+        return crate::auth::google_problem();
+    }
+    if mode == "none" || name == provider::CHAT {
+        return None;
+    }
+    let api_base = cfg.get("api_base").and_then(Value::as_str).unwrap_or(prov.api_base);
+    if api_base.trim_end_matches('/') != prov.api_base.trim_end_matches('/') {
+        return None;
+    }
+    if name == provider::RESPONSES && (mode == "auto" || mode == "chatgpt") && crate::auth::read_store().has_login() {
+        return None;
+    }
+    if (mode == "auto" || mode == "api_key") && saved_api_key(Some(env)).is_some() {
+        return None;
+    }
+    if name == provider::ANTHROPIC {
+        return Some(format!(
+            "No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n(Claude subscriptions cannot be used; Claude models need an API key.)"
+        ));
+    }
+    if mode == "chatgpt" {
+        return Some("Not signed in with ChatGPT. Run `freehand login`.".into());
+    }
+    Some(format!(
+        "Not signed in. One of these sets Freehand up:\n  freehand login             sign in with ChatGPT (uses your Plus or Pro plan)\n  freehand login openai      save an OpenAI API key (or set {env})\n  freehand login anthropic   save an Anthropic API key and use Claude models"
+    ))
+}
+
+/// The key named *env*: from the environment, else the one saved under that name (upstream `providers.api_key`).
+pub fn saved_api_key(env: Option<&str>) -> Option<String> {
+    let env = env?;
+    if let Ok(value) = std::env::var(env) {
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    crate::auth::read_store().api_keys().get(env).cloned().filter(|s| !s.is_empty())
+}
+
+pub const TITLE_PROMPT: &str = "You name conversations. Given the start of one, reply with a title for it and nothing else: at most six words, in the language the person writes in, without quotes, Markdown or a full stop. Do not call a tool.";
+
+/// Name a session after its first exchange, with one small call to its own model, and keep the name.
+/// Nothing is done when the person named it already, or when the call fails.
+pub fn auto_title(d: &Path) -> Option<String> {
+    let session = util::read_json(&d.join("session.json")).ok().flatten()?;
+    if session.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
+        return None;
+    }
+    let entries = crate::export::timeline(d);
+    let asked = entries
+        .iter()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("user") && !e.get("queued").is_some_and(crate::export::py_truthy))
+        .and_then(|e| e.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let said = entries
+        .iter()
+        .find(|e| e.get("kind").and_then(Value::as_str) == Some("assistant"))
+        .and_then(|e| e.get("text").and_then(Value::as_str))
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if asked.is_empty() {
+        return None;
+    }
+    let mut cfg = util::read_json(&d.join("config.json")).ok().flatten()?;
+    let td = std::env::temp_dir().join(format!("freehand-title-{}-{}", std::process::id(), util::now() as u64));
+    let h = td.join("title");
+    let title = (|| -> Option<String> {
+        fs::create_dir_all(&h).ok()?;
+        let asked_head: String = asked.chars().take(2000).collect();
+        let mut text = format!("The person wrote:\n{asked_head}");
+        if !said.is_empty() {
+            let said_head: String = said.chars().take(1000).collect();
+            text.push_str(&format!("\n\nThe reply began:\n{said_head}"));
+        }
+        if let Some(obj) = cfg.as_object_mut() {
+            obj.insert("workdir".into(), json!(td.display().to_string()));
+            obj.insert("reasoning_effort".into(), json!("low"));
+            obj.insert("max_turns".into(), json!(1));
+            obj.insert("status_line".into(), json!(false));
+            obj.insert("progress_updates".into(), json!(false));
+        }
+        util::write_json(&h.join("config.json"), &cfg).ok()?;
+        fs::write(h.join("prompt.md"), TITLE_PROMPT).ok()?;
+        let mut agent = crate::agent::Agent::new(&h);
+        agent.log_to_stderr = false;
+        agent.start();
+        agent.items = vec![provider::user(agent.provider, &text)];
+        let response = agent.call_model().ok()?;
+        let (_, calls, reply) = provider::digest(agent.provider, &response, false);
+        if !calls.is_empty() {
+            return None;
+        }
+        Some(reply)
+    })();
+    let _ = fs::remove_dir_all(&td);
+    let title = clean_title(title.as_deref().unwrap_or(""));
+    if title.is_empty() {
+        return None;
+    }
+    let session = util::read_json(&d.join("session.json")).ok().flatten()?;
+    if session.get("title").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) {
+        return None;
+    }
+    set_title(d, &title).ok()?;
+    Some(title)
+}
+
+pub fn clean_title(reply: &str) -> String {
+    let mut line = reply
+        .trim()
+        .lines()
+        .find(|x| !x.trim().is_empty())
+        .unwrap_or("")
+        .to_string();
+    for _ in 0..2 {
+        line = line
+            .trim()
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches(|c| matches!(c, '*' | '_' | '`' | '"' | '\'' | '“' | '”' | '‘' | '’' | '「' | '」' | '『' | '』'))
+            .trim()
+            .to_string();
+        line = strip_title_label(&line);
+    }
+    line.trim_end_matches(|c| matches!(c, '.' | '。' | '!' | '！')).trim().chars().take(80).collect()
+}
+
+fn strip_title_label(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    let title: Vec<char> = "title".chars().collect();
+    let is_title = chars.len() >= title.len() && chars[..title.len()].iter().zip(&title).all(|(a, b)| a.eq_ignore_ascii_case(b));
+    let is_cn = chars.len() >= 2 && chars[0] == '标' && chars[1] == '题';
+    if is_title {
+        i = title.len();
+    } else if is_cn {
+        i = 2;
+    } else {
+        return line.to_string();
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    if i < chars.len() && (chars[i] == ':' || chars[i] == '：') {
+        i += 1;
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        chars[i..].iter().collect()
+    } else {
+        line.to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,6 +1529,23 @@ mod tests {
         let route = gateway_route("gpt-6-astra", &gw);
         assert_eq!(route.get("provider").and_then(Value::as_str), Some(provider::RESPONSES));
         assert_eq!(route.get("api_base").and_then(Value::as_str), Some("http://gateway.example.com"));
+    }
+
+    #[test]
+    fn clean_title_strips_wrapping_and_labels() {
+        assert_eq!(clean_title("**Title: \"Fix the Parser\"**"), "Fix the Parser");
+        assert_eq!(clean_title("标题：修复解析器"), "修复解析器");
+        assert_eq!(clean_title("Hello world."), "Hello world");
+        assert_eq!(clean_title("## Plan\nmore"), "Plan");
+        assert_eq!(clean_title(""), "");
+        assert_eq!(clean_title("  'quoted title'  "), "quoted title");
+    }
+
+    #[test]
+    fn project_path_prefers_project_then_cwd() {
+        assert_eq!(project_path(&json!({"project": "/p", "cwd": "/c"})), Some("/p".into()));
+        assert_eq!(project_path(&json!({"cwd": "/c"})), Some("/c".into()));
+        assert_eq!(project_path(&json!({})), None);
     }
 
     #[test]
