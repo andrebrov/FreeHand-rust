@@ -23,8 +23,8 @@ Known gaps, all tracked in `PARITY.md`:
   applies at the text level only;
 - the provider client is buffered (no streaming token deltas, no live bash
   tail while a turn runs; Ctrl-O toggles the flag for later groups);
-- a few TUI surfaces are still pending: Ctrl-V image
-  paste, Esc-Esc rewind, `/vim` mode, in-TUI `/login`/`/logout`;
+- a few TUI surfaces are still pending: Esc-Esc rewind, `/vim` mode,
+  in-TUI `/login`/`/logout`;
 - Copilot session execution stays with the upstream Python adapter process
   (there is no Rust Copilot SDK); the pure-logic bridge is ported.
 
@@ -95,7 +95,7 @@ PgUp/PgDn and wheel scroll · Ctrl-O fold/unfold commands · Ctrl-L redraw ·
 Alt-P switch model · Ctrl-F search the conversation (enter/n older, N newer,
 esc close) · Ctrl-R search what you sent (↑ also browses it; history is
 kept per project across sessions) · Ctrl-G / Ctrl-X Ctrl-E edit the draft in
-`$VISUAL`/`$EDITOR` · Alt+↑↓ jump between your messages ·
+`$VISUAL`/`$EDITOR` · Ctrl-V attaches a clipboard image · Alt+↑↓ jump between your messages ·
 drag to select (release copies; double-click selects a word), `/mouse off`
 hands selection back to the terminal.
 

@@ -114,6 +114,8 @@ struct Ui {
     mouse_down: bool,
     copied_text: Arc<Mutex<Option<String>>>,
     find: FindState,
+    images: Vec<(String, Vec<u8>)>,
+    image_paths: HashMap<usize, String>,
     quit: bool,
     model: String,
     session_label: String,
@@ -147,6 +149,62 @@ fn shlex_quote(s: &str) -> String {
     } else {
         format!("'{}'", s.replace('\'', "'\"'\"'"))
     }
+}
+
+/// `[Image #n]` numbers in *text*, unique, in order of appearance (upstream
+/// `re.findall(r"\[Image #(\d+)\]", text)` in `compose`).
+fn image_tokens(text: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 8 <= bytes.len() {
+        if &bytes[i..i + 8] == b"[Image #" {
+            let mut j = i + 8;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 8 && j < bytes.len() && bytes[j] == b']' {
+                if let Ok(n) = text[i + 8..j].parse::<usize>() {
+                    if !out.contains(&n) {
+                        out.push(n);
+                    }
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// *text* with every `[Image #n]` (and one space after it) removed (upstream
+/// `re.sub(r"\[Image #\d+\] ?", "", text)` in `for_history`).
+fn strip_image_tokens(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 8 <= bytes.len() && &bytes[i..i + 8] == b"[Image #" {
+            let mut j = i + 8;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 8 && j < bytes.len() && bytes[j] == b']' {
+                i = j + 1;
+                if i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Copy one char (tokens are ASCII, so byte steps stay on boundaries
+        // only at token starts; advance by char to be safe).
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        out.push_str(&text[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
 }
 
 fn workdir_of(agent: &Agent) -> PathBuf {
@@ -319,14 +377,21 @@ impl Ui {
     }
 
     fn start_turn(&mut self, text: String) {
+        let (parts, labels, problems) = match self.agent.as_ref() {
+            Some(agent) => self.compose(agent, &text),
+            None => (Vec::new(), Vec::new(), Vec::new()),
+        };
         let Some(mut agent) = self.agent.take() else { return };
         {
             let mut lines = Vec::new();
             if let Ok(mut r) = self.renderer.lock() {
-                r.user(&text, &[]);
+                r.user(&text, &labels);
                 lines = r.take_lines();
             }
             self.print_lines("user", &lines);
+        }
+        for problem in &problems {
+            self.notice(problem);
         }
         self.model = agent.cfg.model.clone();
         let renderer = self.renderer.clone();
@@ -351,7 +416,7 @@ impl Ui {
         std::thread::spawn(move || {
             let mut snaps = crate::snapshots::Snapshots::new(&snap_home, &snap_cwd);
             snaps.checkpoint(&text);
-            let result = agent.submit(&text, vec![], true).map_err(|e| e.to_string());
+            let result = agent.submit(&text, parts, true).map_err(|e| e.to_string());
             if snaps.disabled.is_none() {
                 let entries = snaps.entries();
                 if let Some(last) = entries.last() {
@@ -383,6 +448,13 @@ impl Ui {
             return;
         }
         if self.busy {
+            if self.text_has_images(&text) {
+                // Images go with a new message (upstream `handle`).
+                self.notice("Images go with a new message once the model is done (esc stops it); your message is back in the input.");
+                let len = text.chars().count();
+                self.input.set_document(&text, len);
+                return;
+            }
             self.pending.push(text);
             return;
         }
@@ -438,6 +510,7 @@ impl Ui {
                 match session::new_session(&cwd) {
                     Ok(dir) => {
                         self.agent = Some(fresh_agent(&dir));
+                        self.forget_inputs();
                         self.refresh_labels();
                         self.refresh_menu_sources();
                         let label = self.session_label.clone();
@@ -1200,6 +1273,7 @@ impl Ui {
 
     fn switch_to_dir_msg(&mut self, dir: &Path, msg: Option<String>) {
         self.agent = Some(fresh_agent(dir));
+        self.forget_inputs();
         self.refresh_labels();
         self.refresh_menu_sources();
         self.console.clear();
@@ -1791,7 +1865,7 @@ impl Ui {
             Some(i) => i.saturating_sub(1),
         };
         self.history_idx = Some(idx);
-        let text = self.history[idx].clone();
+        let text = self.for_history(&self.history[idx].clone());
         let len = text.chars().count();
         self.input.set_document(&text, len);
     }
@@ -1808,7 +1882,7 @@ impl Ui {
             self.input.set_document(&text, len);
         } else {
             self.history_idx = Some(idx + 1);
-            let text = self.history[idx + 1].clone();
+            let text = self.for_history(&self.history[idx + 1].clone());
             let len = text.chars().count();
             self.input.set_document(&text, len);
         }
@@ -1871,7 +1945,7 @@ impl Ui {
                     self.history.push(left.to_string());
                     self.store_history(left);
                 }
-                text.clone()
+                self.for_history(text)
             }
             None => left.to_string(),
         };
@@ -2144,6 +2218,141 @@ impl Ui {
             text.to_string(),
             std::time::Instant::now() + std::time::Duration::from_secs_f64(secs),
         ));
+    }
+
+    fn image_limit(&self) -> usize {
+        match self.agent.as_ref() {
+            Some(a) if a.cfg.image_max_bytes > 0 => a.cfg.image_max_bytes,
+            _ => 4_000_000,
+        }
+    }
+
+    /// Store *data* as the next `[Image #n]` (upstream `add_image`): flashed and
+    /// refused when it is not a png/jpeg/gif/webp or is over the size limit.
+    fn add_image(&mut self, data: Vec<u8>, label: &str) -> String {
+        let limit = self.image_limit();
+        if inputs::image_mime(&data).is_empty() {
+            self.flash(&format!("{label} is not a png, jpeg, gif or webp image"), 4.0);
+            return String::new();
+        }
+        if data.len() > limit {
+            self.flash(
+                &format!(
+                    "{label} is {}, above the {} limit",
+                    ui::size_text(data.len() as i64),
+                    ui::size_text(limit as i64)
+                ),
+                4.0,
+            );
+            return String::new();
+        }
+        self.images.push((label.to_string(), data));
+        format!("[Image #{}]", self.images.len())
+    }
+
+    /// Ctrl-V (upstream `paste_image`): the clipboard image's token goes in at
+    /// the cursor, or a flash when there is none.
+    fn paste_image(&mut self) {
+        let Some(data) = inputs::clipboard_image() else {
+            self.flash("No image on the clipboard (Cmd+V pastes text)", 4.0);
+            return;
+        };
+        let token = self.add_image(data, "clipboard");
+        if !token.is_empty() {
+            let insert = format!("{token} ");
+            self.input.insert_text(&insert, true);
+        }
+    }
+
+    /// A bracketed paste that is one image file's path (upstream `on_paste`):
+    /// the file attaches and its token is pasted instead; None pastes raw.
+    fn paste_image_path(&mut self, data: &str) -> Option<String> {
+        let agent = self.agent.as_ref()?;
+        let cwd = workdir_of(agent);
+        let path = inputs::image_path(data, &cwd)?;
+        let bytes = std::fs::read(&path).ok()?;
+        let label = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let token = self.add_image(bytes, &label);
+        if token.is_empty() {
+            return None;
+        }
+        let n = self.images.len();
+        self.image_paths.insert(n, path.to_string_lossy().into_owned());
+        Some(format!("{token} "))
+    }
+
+    /// `[Image #n]` of a held image, or a named image file in *text* (upstream
+    /// `compose`): images cannot ride a queued message.
+    fn text_has_images(&self, text: &str) -> bool {
+        if image_tokens(text)
+            .iter()
+            .any(|n| *n >= 1 && *n <= self.images.len())
+        {
+            return true;
+        }
+        match self.agent.as_ref() {
+            Some(agent) => {
+                let (found, _) = inputs::find_images(text, &workdir_of(agent), self.image_limit());
+                !found.is_empty()
+            }
+            None => false,
+        }
+    }
+
+    /// What the model receives besides *text* (upstream `compose`): the
+    /// `[Image #n]` parts and any named image files, their display labels,
+    /// and a problem note per named image that could not attach.
+    fn compose(&self, agent: &Agent, text: &str) -> (Vec<Value>, Vec<String>, Vec<String>) {
+        let limit = if agent.cfg.image_max_bytes == 0 {
+            4_000_000
+        } else {
+            agent.cfg.image_max_bytes
+        };
+        let mut parts: Vec<Value> = Vec::new();
+        let mut labels: Vec<String> = Vec::new();
+        for n in image_tokens(text) {
+            if let Some((label, data)) = n.checked_sub(1).and_then(|i| self.images.get(i)) {
+                if let Some(part) = inputs::image_part(data) {
+                    parts.push(part);
+                }
+                labels.push(format!(
+                    "[Image #{n}] {label} · {}",
+                    ui::size_text(data.len() as i64)
+                ));
+            }
+        }
+        let (found, problems) = inputs::find_images(text, &workdir_of(agent), limit);
+        for (path, part) in &found {
+            parts.push(part.clone());
+            let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+            labels.push(format!(
+                "{} · {}",
+                ui::short_path(path),
+                ui::size_text(size)
+            ));
+        }
+        (parts, labels, problems)
+    }
+
+    /// What ↑ brings back of a sent message (upstream `for_history`): an image
+    /// file by its path (it attaches again); a clipboard image, which nothing
+    /// can bring back, is left out.
+    fn for_history(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for (n, path) in &self.image_paths {
+            out = out.replace(&format!("[Image #{n}]"), &shlex_quote(path));
+        }
+        strip_image_tokens(&out)
+    }
+
+    /// A new session on the screen (/new, /fork, /resume): held images go
+    /// (upstream `forget_inputs`).
+    fn forget_inputs(&mut self) {
+        self.images.clear();
+        self.image_paths.clear();
     }
 
     /// ctrl+o: every run of commands opens up to each command and its whole output (again to
@@ -2654,6 +2863,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         KeyCode::Char('r') if ctrl && !ui.menu_visible() => ui.open_history_search(),
         KeyCode::Char('g') if ctrl && !ui.menu_visible() => ui.edit_in_editor(),
         KeyCode::Char('x') if ctrl && !ui.menu_visible() => ui.ctrl_x = true,
+        KeyCode::Char('v') if ctrl && ui.find.mode.is_none() => ui.paste_image(),
         KeyCode::Char('l') if ctrl => ui.full_redraw = true,
         KeyCode::Char('p') if alt => {
             if ui.busy {
@@ -2780,6 +2990,8 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         mouse_down: false,
         copied_text,
         find: FindState::new(),
+        images: Vec::new(),
+        image_paths: HashMap::new(),
         quit: false,
     };
     let has_items = ui.agent.as_ref().map(|a| !a.items.is_empty()).unwrap_or(false);
@@ -2899,7 +3111,10 @@ fn event_loop(
                     ui.find.query.push_str(&text);
                     ui.find.changed(&mut ui.console.log);
                 } else if !ui.busy && ui.picker.is_none() {
-                    ui.input.insert_text(&data, true);
+                    match ui.paste_image_path(&data) {
+                        Some(insert) => ui.input.insert_text(&insert, true),
+                        None => ui.input.insert_text(&data, true),
+                    }
                     ui.refresh_menu();
                 }
             }
@@ -3019,5 +3234,14 @@ mod tests {
         assert_eq!(grouped, ui::COMMANDS);
         assert_eq!(ui::COMMANDS[0].0, "/diff");
         assert_eq!(ui::COMMANDS[ui::COMMANDS.len() - 1].0, "/help");
+    }
+
+    #[test]
+    fn image_tokens_unique_in_order() {
+        assert_eq!(image_tokens("look [Image #2] and [Image #1] then [Image #2]"), vec![2, 1]);
+        assert_eq!(image_tokens("[Image #] [Image x] [Image #12]"), vec![12]);
+        assert!(image_tokens("no images here").is_empty());
+        assert_eq!(strip_image_tokens("a [Image #1] b [Image #22]c"), "a b c");
+        assert_eq!(strip_image_tokens("[Image #3]"), "");
     }
 }
