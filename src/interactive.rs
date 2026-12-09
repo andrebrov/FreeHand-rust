@@ -34,7 +34,8 @@ use serde_json::{json, Value};
 
 use crate::agent::{Agent, CancelState};
 use crate::tui::{
-    accept_menu, picker_body, select_key, suggest_menu, Fragments, InputBuffer, LogConsole,
+    accept_menu, picker_body, select_key, suggest_menu, FindMode, FindState, Fragments,
+    InputBuffer, LogConsole,
     SelectKey, SelectKeyResult, SelectOutcome, SelectState, MENU_ROWS,
 };
 use crate::ui::{self, Renderer};
@@ -110,6 +111,7 @@ struct Ui {
     mouse_capture: bool,
     mouse_down: bool,
     copied_text: Arc<Mutex<Option<String>>>,
+    find: FindState,
     quit: bool,
     model: String,
     session_label: String,
@@ -1728,6 +1730,10 @@ impl Ui {
     }
 
     fn take_input_and_submit(&mut self) {
+        // The next prompt read ends any search (upstream `read()`).
+        if self.find.mode.is_some() {
+            self.find.end(Some(&mut self.console.log));
+        }
         let text = std::mem::take(&mut self.input.text);
         self.input.cursor = 0;
         self.history_idx = None;
@@ -2058,6 +2064,17 @@ impl Ui {
     }
 
     fn footer_text(&self) -> String {
+        if self.find.mode.is_some() {
+            let (which, count) = self.find.found;
+            let got = if self.find.query.is_empty() {
+                "type to search".to_string()
+            } else if count == 0 {
+                "no match".to_string()
+            } else {
+                format!("{which} of {count}")
+            };
+            return format!("{got} · enter/n older · N newer · esc close");
+        }
         if let Some((text, until)) = &self.flash {
             if std::time::Instant::now() < *until {
                 return text.clone();
@@ -2090,8 +2107,7 @@ impl Ui {
     }
 }
 
-fn input_cursor_pos(text: &str, cursor_chars: usize, width: u16) -> (u16, u16) {
-    let prefix = "› ";
+fn input_cursor_pos(text: &str, cursor_chars: usize, width: u16, prefix: &str) -> (u16, u16) {
     let before: String = text.chars().take(cursor_chars).collect();
     let full = format!("{prefix}{before}");
     let (mut row, mut col) = (0u16, 0u16);
@@ -2224,13 +2240,18 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
         return;
     }
     // Log height: input box grows with wrapped content, capped.
-    let display = format!("› {}", ui.input.text);
+    let display = if ui.find.mode.is_some() {
+        format!("search: {}", ui.find.query)
+    } else {
+        format!("› {}", ui.input.text)
+    };
     let input_rows = display
         .lines()
         .map(|l| ((ui::cwidth(l) / width.max(1)) + 1) as u16)
         .sum::<u16>()
-        .clamp(1, 10);
-    let menu_lines = if ui.menu_visible() {
+        .clamp(1, 10)
+        + 1; // the top border row
+    let menu_lines = if ui.menu_visible() && ui.find.mode.is_none() {
         menu_lines(&ui.menu, ui.menu_at, width)
     } else {
         Vec::new()
@@ -2263,7 +2284,11 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
     frame.render_widget(input_widget, input_area);
 
     let inner = Block::default().borders(Borders::TOP).inner(input_area);
-    let (row, col) = input_cursor_pos(&ui.input.text, ui.input.cursor, inner.width);
+    let (row, col) = if ui.find.mode.is_some() {
+        input_cursor_pos(&ui.find.query, ui.find.query.chars().count(), inner.width, "search: ")
+    } else {
+        input_cursor_pos(&ui.input.text, ui.input.cursor, inner.width, "› ")
+    };
     let cy = inner.y + row.min(inner.height.saturating_sub(1));
     let cx = inner.x + col.min(inner.width.saturating_sub(1));
     frame.set_cursor(cx, cy);
@@ -2275,6 +2300,54 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
 fn handle_key(ui: &mut Ui, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    // Ctrl-F owns the keys while searching (upstream `finding` filter): typing
+    // edits the query, enter/n/N move between matches, esc or ctrl+c closes.
+    if ui.find.mode.is_some() {
+        match key.code {
+            KeyCode::Esc => ui.find.end(Some(&mut ui.console.log)),
+            KeyCode::Char('c') if ctrl => ui.find.end(Some(&mut ui.console.log)),
+            KeyCode::Enter | KeyCode::Up => {
+                ui.find.mode = Some(FindMode::Moving);
+                ui.find.step(&mut ui.console.log, -1);
+            }
+            KeyCode::Char('p') if ctrl => {
+                ui.find.mode = Some(FindMode::Moving);
+                ui.find.step(&mut ui.console.log, -1);
+            }
+            KeyCode::Down => {
+                ui.find.mode = Some(FindMode::Moving);
+                ui.find.step(&mut ui.console.log, 1);
+            }
+            KeyCode::Char('n') if ctrl => {
+                ui.find.mode = Some(FindMode::Moving);
+                ui.find.step(&mut ui.console.log, 1);
+            }
+            KeyCode::Char('f') if ctrl => {
+                ui.find.mode = Some(FindMode::Moving);
+                ui.find.step(&mut ui.console.log, -1);
+            }
+            KeyCode::Char('n') if ui.find.mode == Some(FindMode::Moving) => {
+                ui.find.step(&mut ui.console.log, -1);
+            }
+            KeyCode::Char('N') if ui.find.mode == Some(FindMode::Moving) => {
+                ui.find.step(&mut ui.console.log, 1);
+            }
+            KeyCode::Backspace => {
+                ui.find.query.pop();
+                ui.find.changed(&mut ui.console.log);
+            }
+            KeyCode::Char('u') if ctrl => {
+                ui.find.query.clear();
+                ui.find.changed(&mut ui.console.log);
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                ui.find.query.push(c);
+                ui.find.changed(&mut ui.console.log);
+            }
+            _ => {}
+        }
+        return;
+    }
     // The completion menu owns its keys while it is visible and the model is
     // not working (upstream InputArea bindings, filter `menu & typing`).
     if ui.menu_visible() {
@@ -2375,6 +2448,9 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
             }
         }
         KeyCode::Char('o') if ctrl => ui.toggle_expanded(),
+        KeyCode::Char('f') if ctrl => {
+            let _ = ui.find.start(true);
+        }
         KeyCode::Char('l') if ctrl => ui.full_redraw = true,
         KeyCode::Char('p') if alt => {
             if ui.busy {
@@ -2485,6 +2561,7 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         mouse_capture: session::load_settings().get("mouse") != Some(&Value::Bool(false)),
         mouse_down: false,
         copied_text,
+        find: FindState::new(),
         quit: false,
     };
     let has_items = ui.agent.as_ref().map(|a| !a.items.is_empty()).unwrap_or(false);
@@ -2599,7 +2676,11 @@ fn event_loop(
                 }
             }
             Event::Paste(data) => {
-                if !ui.busy && ui.picker.is_none() {
+                if ui.find.mode.is_some() && ui.picker.is_none() {
+                    let text = data.replace('\n', " ");
+                    ui.find.query.push_str(&text);
+                    ui.find.changed(&mut ui.console.log);
+                } else if !ui.busy && ui.picker.is_none() {
                     ui.input.insert_text(&data, true);
                     ui.refresh_menu();
                 }

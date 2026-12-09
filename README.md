@@ -23,7 +23,7 @@ Known gaps, all tracked in `PARITY.md`:
   applies at the text level only;
 - the provider client is buffered (no streaming token deltas, no live bash
   tail while a turn runs; Ctrl-O toggles the flag for later groups);
-- a few TUI surfaces are still pending: Ctrl-F find UI, Ctrl-R history
+- a few TUI surfaces are still pending: Ctrl-R history
   search, Ctrl-G `$EDITOR`, Ctrl-V image paste, Alt+↑↓ message jumping,
   Esc-Esc rewind, `/vim` mode, in-TUI `/login`/`/logout`;
 - Copilot session execution stays with the upstream Python adapter process
@@ -93,7 +93,8 @@ private). Messages typed while a turn runs queue and send as one follow-up.
 Keys: Enter send · Alt+Enter newline · ↑↓/Ctrl-P/N history (and menu) ·
 Esc/Ctrl-C stop a running turn · Ctrl-D quit on an empty input ·
 PgUp/PgDn and wheel scroll · Ctrl-O fold/unfold commands · Ctrl-L redraw ·
-Alt-P switch model · drag to select (release copies; double-click selects a
+Alt-P switch model · Ctrl-F search the conversation (enter/n older, N newer,
+esc close) · drag to select (release copies; double-click selects a
 word), `/mouse off` hands selection back to the terminal.
 
 `/undo` checkpoints files before every turn: it lists what would be restored,
