@@ -66,6 +66,19 @@ enum Commands {
         #[command(subcommand)]
         command: McpCommand,
     },
+    /// ACP v1 agent over stdio for editors and other clients.
+    Acp {
+        #[arg(long = "session-model")]
+        session_model: Option<String>,
+        #[arg(long = "session-effort")]
+        session_effort: Option<String>,
+        #[arg(long)]
+        provider: Option<String>,
+        #[arg(long = "api-base")]
+        api_base: Option<String>,
+        #[arg(long = "api-key-env")]
+        api_key_env: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -141,6 +154,33 @@ fn real_main() -> anyhow::Result<()> {
                 println!("home: {}", config::home().display());
                 println!("sessions: {}", session::sessions_dir().display());
                 Ok(())
+            }
+            Commands::Acp { session_model, session_effort, provider, api_base, api_key_env } => {
+                let mut overrides = serde_json::Map::new();
+                if let Some(v) = session_model {
+                    overrides.insert("model".to_string(), Value::String(v));
+                }
+                if let Some(v) = session_effort {
+                    overrides.insert("reasoning_effort".to_string(), Value::String(v));
+                }
+                if let Some(v) = provider {
+                    overrides.insert("provider".to_string(), Value::String(v));
+                }
+                if let Some(v) = api_base {
+                    overrides.insert("api_base".to_string(), Value::String(v));
+                }
+                if let Some(v) = api_key_env {
+                    overrides.insert("api_key_env".to_string(), Value::String(v));
+                }
+                let overrides = if overrides.is_empty() {
+                    None
+                } else {
+                    Some(Value::Object(overrides))
+                };
+                std::process::exit(freehand::acp::run(
+                    overrides,
+                    std::sync::Arc::new(freehand::control::RealControllerFactory),
+                ));
             }
             Commands::Mcp { command } => match command {
                 McpCommand::Servers => {

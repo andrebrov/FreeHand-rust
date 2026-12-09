@@ -82,8 +82,8 @@ pub enum CreateError {
     Other,
 }
 
-/// The program-side session a `Conversation` drives. The concrete implementation arrives with
-/// the `control.Controller` port; every method here is one `Conversation`/`Server.open` uses.
+/// The program-side session a `Conversation` drives. The concrete implementation is
+/// `control::Controller`; every method here is one `Conversation`/`Server.open` uses.
 pub trait Controller: Send + Sync {
     fn session_dir(&self) -> &Path;
     fn session_name(&self) -> String {

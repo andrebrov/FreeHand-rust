@@ -146,6 +146,67 @@ pub fn git_root(cwd: &Path) -> Result<PathBuf> {
     Ok(path.canonicalize().unwrap_or(path))
 }
 
+/// Allow a resolved reply file only in another live, registered worktree of cwd's repository.
+pub fn in_related_worktree(cwd: &Path, path: &Path) -> bool {
+    fn identity(folder: &Path) -> Option<(PathBuf, PathBuf)> {
+        let out = git(folder, &["rev-parse", "--show-toplevel", "--git-common-dir"], 2).ok()?;
+        let lines: Vec<&str> = out.lines().collect();
+        if lines.len() != 2 || lines.iter().any(|l| l.is_empty()) {
+            return None;
+        }
+        let resolve = |rel: &str| {
+            let joined = folder.join(rel);
+            joined.canonicalize().unwrap_or(joined)
+        };
+        Some((resolve(lines[0]), resolve(lines[1])))
+    }
+
+    let listing = match git(cwd, &["worktree", "list", "--porcelain", "-z"], 2) {
+        Ok(l) => l,
+        Err(_) => return false,
+    };
+    // NUL framing preserves spaces, quotes and Unicode; truncated output must not grant access.
+    if !listing.ends_with("\0\0") {
+        return false;
+    }
+    for block in listing.split("\0\0") {
+        let mut fields: BTreeMap<String, String> = BTreeMap::new();
+        if !block.is_empty() {
+            for field in block.split('\0') {
+                match field.split_once(' ') {
+                    Some((k, v)) => {
+                        fields.insert(k.to_string(), v.to_string());
+                    }
+                    None => {
+                        fields.insert(field.to_string(), String::new());
+                    }
+                }
+            }
+        }
+        let raw = match fields.get("worktree") {
+            Some(r) if !r.is_empty() => r.clone(),
+            _ => continue,
+        };
+        if fields.contains_key("bare") || fields.contains_key("prunable") {
+            continue;
+        }
+        let root = PathBuf::from(&raw).canonicalize().unwrap_or_else(|_| PathBuf::from(&raw));
+        if !path.ancestors().skip(1).any(|a| a == root) {
+            continue;
+        }
+        let source = match identity(cwd) {
+            Some(s) => s,
+            None => continue,
+        };
+        if root == source.0 {
+            continue;
+        }
+        // A stale registration or a replaced/symlinked directory is not an authorization.
+        return identity(&root) == Some((root.clone(), source.1.clone()));
+    }
+    false
+}
+
 pub fn endpoint(value: &Value) -> Result<String> {
     if !value.is_string() {
         bail!(WorkbenchError::new("An endpoint must be a URL.", 400, "workbench"));
