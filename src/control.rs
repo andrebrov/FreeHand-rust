@@ -5,8 +5,8 @@
 use std::collections::VecDeque;
 use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -795,6 +795,46 @@ impl Shared {
                 }
             }
         }
+    }
+
+    fn subscribe(&self, after: Option<i64>) -> (Option<Vec<Value>>, mpsc::Receiver<Value>, u64, u64) {
+        static NEXT_LISTENER: AtomicU64 = AtomicU64::new(1);
+        let (tx, rx) = mpsc::channel::<Value>();
+        let id = NEXT_LISTENER.fetch_add(1, Ordering::SeqCst);
+        let mut st = self.state.lock().unwrap();
+        let missed = after.and_then(|last| {
+            if last < 0 || last > st.seq as i64 {
+                None
+            } else if last as u64 == st.seq {
+                Some(Vec::new())
+            } else {
+                match st.buffer.front() {
+                    None => None,
+                    Some(first) => {
+                        let first_seq = first.get("seq").and_then(Value::as_i64).unwrap_or(0);
+                        if first_seq > last + 1 {
+                            None
+                        } else {
+                            Some(
+                                st.buffer
+                                    .iter()
+                                    .filter(|ev| ev.get("seq").and_then(Value::as_i64).unwrap_or(0) > last)
+                                    .cloned()
+                                    .collect(),
+                            )
+                        }
+                    }
+                }
+            }
+        });
+        let hello_seq = st.seq;
+        st.listeners.push((
+            id,
+            Arc::new(move |event: &Value| {
+                let _ = tx.send(event.clone());
+            }) as Arc<dyn Fn(&Value) + Send + Sync>,
+        ));
+        (missed, rx, hello_seq, id)
     }
 
     fn account_with(&self, agent: &Agent, cfgv: &Value) -> String {
@@ -2866,6 +2906,78 @@ impl Controller {
 
     pub fn session_dir(&self) -> &Path {
         &self.inner.dir
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.inner.dir
+    }
+
+    pub fn cwd(&self) -> &Path {
+        &self.inner.cwd
+    }
+
+    pub fn cfg_value(&self) -> Value {
+        self.inner.cfg_value_now()
+    }
+
+    pub fn workdir(&self) -> PathBuf {
+        let cfgv = self.inner.cfg_value_now();
+        match cfgv.get("workdir").and_then(Value::as_str) {
+            Some(w) if !w.is_empty() => PathBuf::from(w),
+            _ => self.inner.cwd.clone(),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.inner.state.lock().unwrap().busy
+    }
+
+    pub fn elsewhere(&self) -> bool {
+        self.inner.state.lock().unwrap().elsewhere
+    }
+
+    pub fn asked_at(&self) -> f64 {
+        self.inner.state.lock().unwrap().asked_at
+    }
+
+    pub fn elsewhere_since(&self) -> Option<f64> {
+        self.inner.state.lock().unwrap().elsewhere_since
+    }
+
+    pub fn doing(&self) -> Option<Value> {
+        self.inner.state.lock().unwrap().doing.clone()
+    }
+
+    pub fn listeners_count(&self) -> usize {
+        self.inner.state.lock().unwrap().listeners.len()
+    }
+
+    pub fn seq(&self) -> u64 {
+        self.inner.state.lock().unwrap().seq
+    }
+
+    pub fn emit(&self, event: Value) {
+        self.inner.emit(event);
+    }
+
+    pub fn idle(&self) -> Result<(), ControlError> {
+        self.inner.idle_check()
+    }
+
+    pub fn locked_elsewhere(&self) -> bool {
+        self.inner.locked_elsewhere()
+    }
+
+    pub fn set_closed(&self) {
+        self.inner.state.lock().unwrap().closed = true;
+    }
+
+    pub fn cancel_suggestions(&self) {
+        self.inner.suggestions.cancel(None);
+    }
+
+    pub fn subscribe(&self, after: Option<i64>) -> (Option<Vec<Value>>, mpsc::Receiver<Value>, u64, u64) {
+        self.inner.subscribe(after)
     }
 
     pub fn add_listener(&self, id: u64, listener: Arc<dyn Fn(&Value) + Send + Sync>) {

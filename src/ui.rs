@@ -16,6 +16,81 @@ pub const ALIASES: &[(&str, &str)] = &[
 
 pub const GATEWAY_DOC: &str = "https://github.com/microsoft/FreeHand/blob/main/docs/gateway.md";
 
+/// The commands as /help groups them; the `/` menu lists them in this order
+/// (upstream `ui.py` COMMAND_GROUPS).
+pub const COMMAND_GROUPS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Conversation",
+        &[
+            ("/diff", "file changes since your last message (/diff all: since the first; /diff PATH: one file)"),
+            ("/undo", "put the files back as they were before your last message"),
+            ("/copy", "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)"),
+            ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
+            ("/context", "open the model's editable transcript in $EDITOR"),
+            ("/thinking", "show the model's reasoning summaries (full) or leave them out"),
+            ("/export", "save this session as a web page (or Markdown: /export notes.md)"),
+        ],
+    ),
+    (
+        "Session",
+        &[
+            ("/new", "start a new session in this directory"),
+            ("/resume", "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)"),
+            ("/rename", "give this session a title"),
+            ("/status", "model, credentials, context and cost of this session"),
+            ("/quit", "leave (Ctrl-D also works)"),
+        ],
+    ),
+    (
+        "Model",
+        &[
+            ("/model", "switch the model"),
+            ("/effort", "reasoning effort, among those the model takes"),
+            ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
+        ],
+    ),
+    (
+        "Setup",
+        &[
+            ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
+            ("/logout", "remove the ChatGPT sign-in or a saved API key"),
+            ("/mcp", "your MCP servers and their tools"),
+            ("/skills", "the skills a new session here is told about"),
+            ("/theme", "dark or light colours, or auto (the terminal's)"),
+            ("/vim", "vim keys in the input, or back to the usual ones"),
+            ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
+            ("/help", "commands and keys"),
+        ],
+    ),
+];
+
+/// Every built-in command (name, about) in menu order.
+pub const COMMANDS: &[(&str, &str)] = &[
+    ("/diff", "file changes since your last message (/diff all: since the first; /diff PATH: one file)"),
+    ("/undo", "put the files back as they were before your last message"),
+    ("/copy", "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)"),
+    ("/fork", "copy this conversation into a new session and go on there (also /branch)"),
+    ("/context", "open the model's editable transcript in $EDITOR"),
+    ("/thinking", "show the model's reasoning summaries (full) or leave them out"),
+    ("/export", "save this session as a web page (or Markdown: /export notes.md)"),
+    ("/new", "start a new session in this directory"),
+    ("/resume", "switch to an earlier session (ctrl+a: every folder's; ctrl+r renames, ctrl+d deletes)"),
+    ("/rename", "give this session a title"),
+    ("/status", "model, credentials, context and cost of this session"),
+    ("/quit", "leave (Ctrl-D also works)"),
+    ("/model", "switch the model"),
+    ("/effort", "reasoning effort, among those the model takes"),
+    ("/usage", "this session's tokens and cost (and your ChatGPT plan's page)"),
+    ("/login", "sign in with ChatGPT, or save an OpenAI or Anthropic API key"),
+    ("/logout", "remove the ChatGPT sign-in or a saved API key"),
+    ("/mcp", "your MCP servers and their tools"),
+    ("/skills", "the skills a new session here is told about"),
+    ("/theme", "dark or light colours, or auto (the terminal's)"),
+    ("/vim", "vim keys in the input, or back to the usual ones"),
+    ("/mouse", "turn mouse capture off (the terminal selects) or back on (wheel scrolls, drag copies)"),
+    ("/help", "commands and keys"),
+];
+
 pub const INDENT: &str = " │    ";
 
 pub const TAIL_LINES: usize = 4;
@@ -191,12 +266,18 @@ pub fn viewed_note(viewed: &[serde_json::Value]) -> String {
 }
 
 pub fn cost_text(agent: &Agent, long: bool) -> String {
-    let cost = agent.meta.cost_usd;
-    if long {
-        format!("${:.4}", cost)
-    } else {
-        kfmt(cost * 100.0) + "¢"
+    let m = &agent.meta;
+    if !m.cost_known || m.input_tokens == 0 {
+        return String::new();
     }
+    if m.auth.as_deref() == Some("chatgpt") {
+        let mut text = format!("≈${:.2}", m.cost_usd);
+        if long {
+            text.push_str(" at API prices");
+        }
+        return text;
+    }
+    format!("${:.2}", m.cost_usd)
 }
 
 pub fn status_text(agent: &Agent) -> String {
@@ -328,19 +409,35 @@ static WRITES: Lazy<Regex> = Lazy::new(|| {
 });
 
 pub fn summary_text(commands: &[String], active: bool) -> Text {
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, cmd) in commands.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::from(Span::styled(" | ", Style::default().fg(Color::DarkGray))));
-        }
-        let style = if active {
-            Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::White)
-        };
-        lines.push(Line::from(Span::styled(cmd, style)));
+    // Upstream: counts by kind in KINDS order — "Read 2 files, ran 1 shell
+    // command", or while one runs "Reading…, running ……".
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for c in commands {
+        *counts.entry(command_kind(c)).or_insert(0) += 1;
     }
-    Text::from(lines)
+    let mut spans: Vec<Span> = Vec::new();
+    let mut i = 0;
+    for (kind, (doing, did, one, many)) in KINDS {
+        let Some(&n) = counts.get(*kind) else { continue };
+        let verb = if active { doing } else { did };
+        let head = if i == 0 {
+            format!("{verb} ")
+        } else {
+            let mut v: Vec<char> = verb.chars().collect();
+            if let Some(f) = v.first_mut() {
+                *f = f.to_lowercase().next().unwrap_or(*f);
+            }
+            format!(", {} ", v.iter().collect::<String>())
+        };
+        spans.push(Span::raw(head));
+        spans.push(Span::styled(n.to_string(), Style::default().add_modifier(Modifier::BOLD)));
+        spans.push(Span::raw(format!(" {}", if n == 1 { one } else { many })));
+        i += 1;
+    }
+    if active {
+        spans.push(Span::raw("…"));
+    }
+    Text::from(Line::from(spans))
 }
 
 pub fn plain_line(line: &str) -> String {
@@ -352,12 +449,34 @@ pub fn paste_lines(data: &str) -> usize {
     data.lines().count()
 }
 
-const STOPPED: &str = "[stopped]";
+pub const STOPPED: &str = "[stopped]";
 
 pub fn bash_parts(result: &str) -> (String, bool, String) {
-    let stopped = result.trim_end() == STOPPED;
-    let output = result.trim_end_matches(STOPPED).trim_end().to_string();
-    (output, stopped, "".into())
+    // Upstream: the last line is the status tail ("[exit 1, 0.2s]") when it
+    // starts with "["; ok = "[exit 0…", status joins the bracketed parts
+    // after the exit code ("not run" when there is no tail).
+    let (mut body, tail0) = match result.rfind('\n') {
+        Some(i) => (&result[..i], &result[i + 1..]),
+        None => ("", result),
+    };
+    let tail = if tail0.starts_with('[') {
+        tail0
+    } else {
+        body = result;
+        ""
+    };
+    let ok = tail.starts_with("[exit 0");
+    let parts: Vec<&str> = if tail.is_empty() {
+        vec!["not run"]
+    } else {
+        tail.trim_matches(|c| c == '[' || c == ']').split(", ").collect()
+    };
+    let status = if ok {
+        parts[1.min(parts.len())..].join(" · ")
+    } else {
+        parts.join(" · ")
+    };
+    (body.to_string(), ok, status)
 }
 
 pub fn tail_lines(body: &str, limit: usize, hint: &str) -> Vec<String> {
@@ -532,13 +651,13 @@ pub const KINDS: &[(&str, (&str, &str, &str, &str))] = &[
 
 /// A renderable built when it is drawn, at the width it is drawn at.
 pub struct Deferred {
-    pub build: Box<dyn Fn() -> String>,
-    pub redraw: Option<Box<dyn Fn()>>,
+    pub build: Box<dyn Fn() -> String + Send>,
+    pub redraw: Option<Box<dyn Fn() + Send>>,
     pub tag: String,
 }
 
 impl Deferred {
-    pub fn bind(&mut self, redraw: Box<dyn Fn()>) {
+    pub fn bind(&mut self, redraw: Box<dyn Fn() + Send>) {
         self.redraw = Some(redraw);
     }
 
@@ -573,6 +692,1178 @@ impl Commands {
 pub struct CommandEntry {
     pub command: String,
     pub result: Option<String>,
+}
+
+// ---- Renderer (ui.py) ---------------------------------------------------------------- //
+// The plain-text core of upstream `Renderer`: the same state machine and line
+// shapes, but lines are collected as plain strings instead of rich `Text`
+// (no styles, no Deferred/gutter wrapping, no Markdown rendering — reply
+// text is shown as-is). Spinner/theme painting is left to callers.
+
+pub const DOT: &str = "●";
+pub const PIPE: &str = " │";
+pub const BRANCH: &str = " ├─ ";
+pub const CLOSE: &str = " ╰─ ";
+pub const FAILED_LINES: usize = 8;
+pub const FAILED_SHOWN: usize = 3;
+
+static TITLE_RE: Lazy<Regex> =
+    Lazy::new(|| Regex::new(r"(?s)^\s*\*\*(.+?)\*\*\s*").unwrap());
+
+fn rv_str<'a>(data: &'a serde_json::Map<String, serde_json::Value>, key: &str) -> &'a str {
+    data.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+fn rv_f64(data: &serde_json::Map<String, serde_json::Value>, key: &str) -> Option<f64> {
+    match data.get(key) {
+        Some(serde_json::Value::Number(n)) => n.as_f64(),
+        Some(serde_json::Value::String(s)) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Shows what the agent does, as plain lines (see module note above).
+pub struct Renderer {
+    pub live: bool,
+    pub width: usize,
+    pub height: usize,
+    pub workdir: std::path::PathBuf,
+    pub open: Option<String>,
+    pub partial: String,
+    pub md: Vec<String>,
+    pub fence: bool,
+    pub in_reply: bool,
+    pub thinking: String,
+    pub summary: String,
+    pub summary_shown: usize,
+    pub printed: bool,
+    pub in_turn: bool,
+    pub last_kind: Option<String>,
+    pub phase: Option<String>,
+    pub phase_t0: f64,
+    pub tool: Option<(String, serde_json::Map<String, serde_json::Value>)>,
+    pub title: Option<String>,
+    pub last_output: Option<(String, String)>,
+    pub group: Option<Commands>,
+    pub expanded: bool,
+    pub stream_chars: usize,
+    pub retrying: Option<String>,
+    pub retry_until: f64,
+    pub heard: bool,
+    pub server: String,
+    pub tool_file: Option<String>,
+    tail_key: Option<(String, u64, i64)>,
+    tail_cache: Vec<String>,
+    call_state: Option<(bool, Option<String>, bool, usize)>,
+    out: Vec<String>,
+}
+
+impl Renderer {
+    pub fn new(width: usize, height: usize, live: bool, thinking: &str, workdir: &Path) -> Self {
+        Self {
+            live,
+            width,
+            height,
+            workdir: workdir.to_path_buf(),
+            open: None,
+            partial: String::new(),
+            md: Vec::new(),
+            fence: false,
+            in_reply: false,
+            thinking: if ["titles", "full", "off"].contains(&thinking) {
+                thinking.to_string()
+            } else {
+                "titles".to_string()
+            },
+            summary: String::new(),
+            summary_shown: 0,
+            printed: false,
+            in_turn: false,
+            last_kind: None,
+            phase: None,
+            phase_t0: 0.0,
+            tool: None,
+            title: None,
+            last_output: None,
+            group: None,
+            expanded: false,
+            stream_chars: 0,
+            retrying: None,
+            retry_until: 0.0,
+            heard: false,
+            server: "the server".to_string(),
+            tool_file: None,
+            tail_key: None,
+            tail_cache: Vec::new(),
+            call_state: None,
+            out: Vec::new(),
+        }
+    }
+
+    /// Drains the lines produced since the last take.
+    pub fn take_lines(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.out)
+    }
+
+    fn push(&mut self, line: String) {
+        self.out.push(line);
+    }
+
+    fn gutter_lines(&mut self, text: &str, first: &str, rest: &str) {
+        for (i, line) in text.split('\n').enumerate() {
+            self.push(format!("{}{line}", if i == 0 { first } else { rest }));
+        }
+    }
+
+    pub fn doing(&self, now: f64) -> String {
+        if let Some((name, _)) = &self.tool {
+            if name == "bash" {
+                return "Running".to_string();
+            }
+        }
+        if let Some(retrying) = &self.retrying {
+            let left = (self.retry_until - now).ceil() as i64;
+            return if left > 0 {
+                format!("Retrying in {left}s · {retrying}")
+            } else {
+                format!("Retrying now · {retrying}")
+            };
+        }
+        if self.phase.as_deref() == Some("thinking")
+            && !self.heard
+            && now - self.phase_t0 > WAIT_NOTE_S
+        {
+            return format!("Waiting for {} to answer", self.server);
+        }
+        if let Some(title) = &self.title {
+            return title.clone();
+        }
+        match self.phase.as_deref() {
+            Some("writing") => "Writing".to_string(),
+            _ => "Thinking".to_string(),
+        }
+    }
+
+    pub fn live_tail(&mut self, limit: usize, now: f64) -> Vec<String> {
+        let Some(path) = self.tool_file.clone() else { return Vec::new() };
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Ok(st) = std::fs::metadata(&path) else { return Vec::new() };
+        let key = (path.clone(), st.len(), (now * 5.0) as i64);
+        if self.tail_key.as_ref() != Some(&key) {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut text = String::new();
+            if let Ok(mut f) = std::fs::File::open(&path) {
+                let _ = f.seek(SeekFrom::Start(st.len().saturating_sub(16384)));
+                let mut buf = Vec::new();
+                if f.read_to_end(&mut buf).is_ok() {
+                    text = String::from_utf8_lossy(&buf).into_owned();
+                }
+            }
+            if st.len() <= 16384 {
+                if let Some((_, args)) = &self.tool {
+                    let prefix = format!("$ {}\n", rv_str(args, "command"));
+                    if let Some(rest) = text.strip_prefix(&prefix) {
+                        text = rest.to_string();
+                    }
+                }
+            }
+            let flat = text.replace("\r\n", "\n");
+            let trimmed = flat.trim_end_matches('\n');
+            self.tail_cache = if text.trim().is_empty() {
+                Vec::new()
+            } else {
+                trimmed
+                    .lines()
+                    .map(|l| l.rsplit('\r').next().unwrap_or("").to_string())
+                    .filter(|l| !l.trim().is_empty())
+                    .collect()
+            };
+            self.tail_key = Some(key);
+        }
+        let from = self.tail_cache.len().saturating_sub(limit);
+        self.tail_cache[from..].to_vec()
+    }
+
+    pub fn output_so_far(&self) -> String {
+        let Some(path) = &self.tool_file else { return String::new() };
+        let text = match std::fs::read(path) {
+            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+            Err(_) => return String::new(),
+        };
+        if text.starts_with("$ ") {
+            match text.find('\n') {
+                Some(i) => text[i + 1..].to_string(),
+                None => text,
+            }
+        } else {
+            text
+        }
+    }
+
+    pub fn fit(&self, text: &str, margin: usize) -> String {
+        fit(text, self.width.saturating_sub(margin).max(20))
+    }
+
+    pub fn rel(&self, path: &str) -> String {
+        let p = Path::new(path);
+        if p.is_absolute() {
+            if let Ok(r) = p.strip_prefix(&self.workdir) {
+                return r.to_string_lossy().into_owned();
+            }
+        }
+        path.to_string()
+    }
+
+    fn elbow_lines(&self, lines: &[String], indent: &str) -> Vec<String> {
+        lines
+            .iter()
+            .map(|l| format!("{}{}", indent, self.fit(l, INDENT.chars().count() + 1)))
+            .collect()
+    }
+
+    pub fn end_group(&mut self) {
+        let Some(mut g) = self.group.take() else { return };
+        g.done = true;
+        let lines = self.group_text(&g);
+        self.out.extend(lines);
+    }
+
+    pub fn gap(&mut self, kind: &str, aside: bool) {
+        let group_running = self.group.as_ref().is_some_and(|g| {
+            g.calls
+                .iter()
+                .any(|c| c.get("result").is_none_or(|r| r.is_null()))
+        });
+        if !(aside && group_running) {
+            self.end_group();
+        }
+        if kind != "reply" {
+            self.in_reply = false;
+        }
+        if self.printed {
+            self.push(if self.in_turn {
+                PIPE.to_string()
+            } else {
+                String::new()
+            });
+        }
+        self.printed = true;
+        self.last_kind = Some(kind.to_string());
+    }
+
+    pub fn lead_str(&self) -> String {
+        if self.in_turn {
+            format!("{PIPE}  ")
+        } else {
+            "  ".to_string()
+        }
+    }
+
+    fn threaded(&mut self, text: &str, lead: &str) {
+        self.gutter_lines(text, lead, lead);
+    }
+
+    pub fn close_turn(&mut self, text: &str) {
+        self.close_line();
+        self.gap("done", false);
+        self.gutter_lines(text, CLOSE, &format!("{PIPE}  "));
+        self.in_turn = false;
+    }
+
+    pub fn close_line(&mut self) {
+        if let Some(kind) = self.open.take() {
+            if !self.partial.is_empty() {
+                let line = std::mem::take(&mut self.partial);
+                self.emit(&line, &kind);
+            }
+            self.partial.clear();
+        }
+        self.flush_md();
+    }
+
+    pub fn flush_md(&mut self) {
+        if self.md.is_empty() {
+            return;
+        }
+        let text = self.md.join("\n");
+        self.md.clear();
+        self.fence = false;
+        self.reply(&text, "");
+    }
+
+    pub fn reply(&mut self, text: &str, mark_style: &str) {
+        let rest = format!("{PIPE}  ");
+        let mark = if self.in_reply {
+            self.push(PIPE.to_string());
+            rest.clone()
+        } else {
+            self.gap("reply", false);
+            self.in_reply = true;
+            if mark_style.is_empty() {
+                BRANCH.to_string()
+            } else {
+                format!("{BRANCH}✓ ")
+            }
+        };
+        self.gutter_lines(text, &mark, &rest);
+        self.last_kind = Some("reply".to_string());
+    }
+
+    pub fn write(&mut self, text: &str, kind: &str) {
+        if self.open.as_deref() != Some(kind) {
+            self.close_line();
+            self.open = Some(kind.to_string());
+        }
+        if kind == "text" {
+            self.phase = Some("writing".to_string());
+        }
+        self.partial.push_str(text);
+        while let Some(i) = self.partial.find('\n') {
+            let line: String = self.partial.drain(..=i).collect();
+            let line = line.trim_end_matches('\n').to_string();
+            self.emit(&line, kind);
+        }
+    }
+
+    pub fn emit(&mut self, line: &str, kind: &str) {
+        if kind == "reasoning" {
+            self.flush_md();
+            if !line.trim().is_empty() {
+                let lead = format!("{PIPE} ");
+                self.threaded(line, &lead);
+            }
+            return;
+        }
+        let stripped = line.trim();
+        if stripped.starts_with("```") || stripped.starts_with("~~~") {
+            self.md.push(line.to_string());
+            self.fence = !self.fence;
+            if !self.fence {
+                self.flush_md();
+            }
+        } else if self.fence {
+            self.md.push(line.to_string());
+        } else if stripped.is_empty() {
+            self.flush_md();
+        } else {
+            self.md.push(line.to_string());
+        }
+    }
+
+    pub fn retry(&mut self, data: &serde_json::Map<String, serde_json::Value>, fallback: bool) {
+        let streamed = !self.partial.is_empty() || !self.md.is_empty() || self.open.is_some();
+        self.partial.clear();
+        self.open = None;
+        self.md.clear();
+        self.fence = false;
+        self.summary.clear();
+        self.summary_shown = 0;
+        self.title = None;
+        if let Some((printed, last_kind, in_reply, stream_chars)) = self.call_state.take() {
+            self.printed = printed;
+            self.last_kind = last_kind;
+            self.in_reply = in_reply;
+            self.stream_chars = stream_chars;
+        }
+        let reason = rv_str(data, "reason").to_string();
+        let status_num = data.get("status").and_then(|v| v.as_i64());
+        let status = if data.get("status").is_some_and(|v| !v.is_null()) {
+            match status_num {
+                Some(n) => format!("HTTP {n}"),
+                None => format!("HTTP {}", rv_str(data, "status")),
+            }
+        } else if reason.contains("cut") {
+            "connection cut".to_string()
+        } else if reason.contains("refused") {
+            "connection refused".to_string()
+        } else if reason.contains("answer") || reason.contains("reach") {
+            "no answer".to_string()
+        } else if reason.is_empty() {
+            "failed".to_string()
+        } else {
+            reason.clone()
+        };
+        let mut detail = rv_str(data, "detail").to_string();
+        if reason.contains("refused") && data.get("status").is_none_or(|v| v.is_null()) {
+            detail = format!("is the server running at {}?", self.server);
+        }
+        let mut retrying = if detail.is_empty() {
+            status
+        } else {
+            format!("{status}: {detail}")
+        };
+        let attempt = data.get("attempt").and_then(|v| v.as_i64()).unwrap_or(1);
+        let maximum = data.get("max_retries").and_then(|v| v.as_i64());
+        if data.get("waiting_for_network").is_some_and(|v| v.as_bool().unwrap_or(false)) {
+            retrying = format!("Waiting for network · {retrying}");
+        }
+        if !fallback {
+            let layer = rv_str(data, "layer");
+            let layer = if layer.is_empty() { "stream" } else { layer };
+            retrying += &match maximum {
+                Some(m) => format!(" · {layer} retry {attempt}/{m}"),
+                None => format!(" · attempt {}", attempt + 1),
+            };
+        }
+        self.retry_until = rv_f64(data, "retry_at")
+            .unwrap_or_else(|| now_secs() + rv_f64(data, "wait_s").unwrap_or(0.0));
+        self.retrying = Some(retrying.clone());
+        if fallback {
+            self.notice(&retrying);
+        } else if !self.live {
+            let said_detail = rv_str(data, "detail");
+            let said = if said_detail.is_empty() {
+                String::new()
+            } else {
+                format!(": {said_detail}")
+            };
+            let count = match maximum {
+                Some(m) => format!("retry {attempt}/{m}"),
+                None => format!("attempt {}", attempt + 1),
+            };
+            let wait_s = rv_f64(data, "wait_s").unwrap_or(0.0);
+            self.notice(&format!("⚠ {reason}{said}; retrying in {wait_s:.1}s ({count})"));
+        }
+        if streamed {
+            self.notice("The reply was cut off; it starts again below.");
+        }
+    }
+
+    pub fn find_title(&mut self, final_: bool) {
+        if self.title.is_some() {
+            return;
+        }
+        if let Some(m) = TITLE_RE.find(&self.summary) {
+            // group 1 via captures
+            if let Some(caps) = TITLE_RE.captures(&self.summary) {
+                self.title = Some(caps[1].trim().to_string());
+                self.summary_shown = m.end();
+                return;
+            }
+        }
+        if final_ && !self.summary.trim().is_empty() {
+            let stripped = self.summary.trim();
+            let first = stripped.lines().next().unwrap_or("");
+            let shown = self.summary.find(first).unwrap_or(0) + first.len();
+            self.title = Some(first.chars().take(100).collect());
+            self.summary_shown = shown;
+        }
+    }
+
+    pub fn settle(&mut self, finished: bool) {
+        self.find_title(true);
+        let title = self.title.take();
+        let body = self.summary.get(self.summary_shown..).unwrap_or("").trim().to_string();
+        self.summary.clear();
+        self.summary_shown = 0;
+        let Some(title) = title else { return };
+        if self.thinking == "off" || (self.live && self.thinking != "full") {
+            return;
+        }
+        self.close_line();
+        self.gap("reasoning", false);
+        self.push(format!(
+            " ◇ {}",
+            if finished { past_tense(&title) } else { title }
+        ));
+        if self.thinking == "full" {
+            let lead = format!("{PIPE} ");
+            for line in body.lines() {
+                if !line.trim().is_empty() {
+                    self.threaded(line, &lead);
+                }
+            }
+        }
+    }
+
+    pub fn user(&mut self, text: &str, attachments: &[String]) {
+        self.close_line();
+        self.gap("user", false);
+        let mut lines: Vec<String> = if text.is_empty() {
+            vec![String::new()]
+        } else {
+            text.lines().map(|s| s.to_string()).collect()
+        };
+        if lines.len() > 12 {
+            let more = lines.len() - 9;
+            let mut kept: Vec<String> = lines[..6].to_vec();
+            kept.push(format!("… {more} more lines"));
+            kept.extend(lines[lines.len() - 3..].iter().cloned());
+            lines = kept;
+        }
+        let mut body = lines.join("\n");
+        for label in attachments {
+            body.push_str(&format!("\n⎿  {label}"));
+        }
+        self.gutter_lines(&body, " › ", "   ");
+        self.in_turn = true;
+    }
+
+    pub fn command(&mut self, text: &str) {
+        self.close_line();
+        self.gap("command", true);
+        self.gutter_lines(text, " › ", "   ");
+    }
+
+    pub fn shell(&mut self, command: &str, rc: i64, output: &str) {
+        self.gap("shell", false);
+        let head = format!(" ! {command}");
+        self.push(head.clone());
+        let indent = if self.in_turn {
+            INDENT.to_string()
+        } else {
+            " ".repeat(INDENT.chars().count())
+        };
+        let keep = if self.live {
+            self.height.saturating_sub(12).max(20)
+        } else {
+            40
+        };
+        let status = if rc == 0 { String::new() } else { format!("exit {rc}") };
+        self.output_lines(output, &status, &indent, keep);
+        self.last_output = Some((head, output.to_string()));
+    }
+
+    pub fn info(&mut self, text: &str, kind: &str) {
+        self.close_line();
+        let lead = self.lead_str();
+        self.threaded(text, &lead);
+        self.printed = true;
+        self.last_kind = Some(kind.to_string());
+    }
+
+    pub fn notice(&mut self, text: &str) {
+        self.close_line();
+        self.gap("notice", true);
+        let lead = self.lead_str();
+        self.threaded(text, &lead);
+    }
+
+    pub fn interrupted(&mut self) {
+        if let Some(g) = &mut self.group {
+            let last_none = g
+                .calls
+                .last()
+                .is_some_and(|c| c.get("result").is_none_or(|r| r.is_null()));
+            if last_none {
+                let last = g.calls.len() - 1;
+                g.calls[last]["result"] = serde_json::Value::String(STOPPED.to_string());
+            }
+        }
+        self.settle(false);
+        self.close_turn("Interrupted · tell the model what to do instead");
+    }
+
+    pub fn header_parts(
+        &self,
+        name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        room: i64,
+    ) -> Vec<(String, String)> {
+        if name == "bash" {
+            let cmd = rv_str(args, "command");
+            let mut lines: Vec<&str> = cmd.trim().lines().collect();
+            if lines.is_empty() {
+                lines.push("");
+            }
+            let mut notes: Vec<(String, String)> = Vec::new();
+            if lines.len() > 1 {
+                notes.push((
+                    "dim".to_string(),
+                    format!(" +{} line{}", lines.len() - 1, if lines.len() > 2 { "s" } else { "" }),
+                ));
+            }
+            if let Some(t) = rv_f64(args, "timeout_s") {
+                if t != 0.0 {
+                    notes.push(("dim".to_string(), format!(" · timeout {}", duration(t))));
+                }
+            }
+            let notes_len: i64 = notes
+                .iter()
+                .map(|(_, t)| t.chars().count() as i64)
+                .sum::<i64>()
+                + 2;
+            let mut out = vec![("shell".to_string(), "$ ".to_string())];
+            out.push((
+                String::new(),
+                fit(lines[0], (room - notes_len).max(12) as usize),
+            ));
+            out.extend(notes);
+            return out;
+        }
+        let shown = fit(
+            &serde_json::Value::Object(args.clone()).to_string(),
+            (room - name.chars().count() as i64 - 2).max(12) as usize,
+        );
+        vec![
+            ("bold".to_string(), name.to_string()),
+            (String::new(), format!("({shown})")),
+        ]
+    }
+
+    pub fn header(
+        &self,
+        name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        meta: Option<&str>,
+        parts: Option<Vec<(String, String)>>,
+        lead: &str,
+    ) -> String {
+        let edge = (self.width.min(110) as i64) - 1;
+        let room = edge
+            - lead.chars().count() as i64
+            - meta.map(|m| cwidth(m) as i64 + 2).unwrap_or(0);
+        let pieces = parts.unwrap_or_else(|| self.header_parts(name, args, room));
+        let mut text = lead.to_string();
+        for (_, piece) in &pieces {
+            text.push_str(piece);
+        }
+        if let Some(meta) = meta {
+            let pad = (edge - cwidth(&text) as i64 - cwidth(meta) as i64).max(2);
+            text.push_str(&" ".repeat(pad as usize));
+            text.push_str(meta);
+        }
+        text
+    }
+
+    pub fn tool_start(&mut self, name: &str, args: serde_json::Map<String, serde_json::Value>) {
+        self.close_line();
+        self.tool = Some((name.to_string(), args.clone()));
+        self.phase = Some("tool".to_string());
+        self.phase_t0 = now_secs();
+        if self.live && name == "bash" {
+            if self.group.is_none() {
+                self.gap("tool", false);
+                self.group = Some(Commands::new());
+            }
+            if let Some(g) = &mut self.group {
+                g.calls.push(serde_json::json!({
+                    "command": rv_str(&args, "command"),
+                    "args": args,
+                    "result": null,
+                }));
+            }
+            return;
+        }
+        if self.live {
+            return;
+        }
+        self.gap("tool", false);
+        let head = self.header(name, &args, None, None, BRANCH);
+        self.push(head);
+    }
+
+    pub fn tool_end(
+        &mut self,
+        name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        result: &str,
+    ) {
+        self.tool = None;
+        self.phase = Some("thinking".to_string());
+        self.phase_t0 = now_secs();
+        self.tool_file = None;
+        self.heard = true;
+        if name == "bash" && self.live && self.group.is_some() {
+            let (body, ok, status) = bash_parts(result);
+            let _ = (body, ok);
+            let head = self.header(name, args, Some(&status), None, BRANCH);
+            self.last_output = Some((head, result.to_string()));
+            if let Some(g) = &mut self.group {
+                if let Some(c) = g
+                    .calls
+                    .iter_mut()
+                    .find(|c| c.get("result").is_none_or(|r| r.is_null()))
+                {
+                    c["result"] = serde_json::Value::String(result.to_string());
+                }
+            }
+            return;
+        }
+        if name == "bash" {
+            let (body, ok, status) = bash_parts(result);
+            let head = self.header(name, args, Some(&status), None, BRANCH);
+            self.last_output = Some((head, result.to_string()));
+            if self.live {
+                self.gap("tool", false);
+                self.push(self.header(name, args, Some(&status), None, BRANCH));
+            }
+            let st = if self.live || ok { "" } else { &status };
+            self.output_lines(&body, st, INDENT, 6);
+            return;
+        }
+        let lines: Vec<String> = result.lines().take(3).map(|s| s.to_string()).collect();
+        self.result_lines(name, args, false, &lines);
+    }
+
+    fn result_lines(
+        &mut self,
+        name: &str,
+        args: &serde_json::Map<String, serde_json::Value>,
+        ok: bool,
+        lines: &[String],
+    ) {
+        if self.live {
+            self.gap("tool", false);
+            let meta = if ok { None } else { Some("failed") };
+            let head = self.header(name, args, meta, None, BRANCH);
+            self.push(head);
+        }
+        let elbow = self.elbow_lines(lines, INDENT);
+        self.out.extend(elbow);
+    }
+
+    pub fn output_lines(&mut self, body: &str, status: &str, indent: &str, keep: usize) {
+        let mut lines: Vec<String> = body.trim_end_matches('\n').lines().map(|s| s.to_string()).collect();
+        if body.is_empty() {
+            lines.clear();
+        }
+        if lines.len() > keep {
+            let head = keep / 2;
+            let tail = keep - head - 1;
+            let more = format!(
+                "… +{} lines{}",
+                lines.len() - head - tail,
+                if self.live { " (ctrl+o for all of it)" } else { "" }
+            );
+            let mut kept: Vec<String> = lines[..head].to_vec();
+            kept.push(more);
+            kept.extend(lines[lines.len() - tail..].iter().cloned());
+            lines = kept;
+        }
+        if lines.is_empty() {
+            lines = vec!["(no output)".to_string()];
+        }
+        let elbow = self.elbow_lines(&lines, indent);
+        self.out.extend(elbow);
+        if !status.is_empty() {
+            self.push(format!("{indent}{status}"));
+        }
+    }
+
+    pub fn expand_last(&mut self) {
+        let Some((head, text)) = self.last_output.clone() else { return };
+        self.close_line();
+        self.gap("expand", false);
+        self.push(head);
+        let lines: Vec<String> = {
+            let t = text.trim_end_matches('\n');
+            if t.is_empty() {
+                vec![String::new()]
+            } else {
+                t.lines().map(|s| s.to_string()).collect()
+            }
+        };
+        let elbow = self.elbow_lines(&lines, INDENT);
+        self.out.extend(elbow);
+    }
+
+    fn text_plain(t: &Text) -> String {
+        t.lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn group_text(&self, g: &Commands) -> Vec<String> {
+        if self.expanded {
+            return self.group_detail(g);
+        }
+        let commands: Vec<String> = g
+            .calls
+            .iter()
+            .map(|c| rv_str(c.as_object().unwrap(), "command").to_string())
+            .collect();
+        let running = g.calls.last().is_some_and(|c| {
+            c.get("result").is_none_or(|r| r.is_null())
+        });
+        let mut line = Self::text_plain(&summary_text(&commands, running));
+        let is_stopped = |c: &serde_json::Value| {
+            c.get("result").and_then(|r| r.as_str()) == Some(STOPPED)
+        };
+        let failed: Vec<&serde_json::Value> = g
+            .calls
+            .iter()
+            .filter(|c| {
+                let r = c.get("result").and_then(|v| v.as_str());
+                r.is_some() && r != Some(STOPPED) && !bash_parts(r.unwrap()).1
+            })
+            .collect();
+        if !failed.is_empty() {
+            line.push_str(&format!(" · {} failed", failed.len()));
+        }
+        if g.calls.iter().any(is_stopped) {
+            line.push_str(" · stopped");
+        }
+        let mut out = vec![format!("{BRANCH}{line}")];
+        for c in failed.iter().take(FAILED_SHOWN) {
+            out.extend(self.failure(c));
+        }
+        if failed.len() > FAILED_SHOWN {
+            let mut more = format!("… and {} more failed", failed.len() - FAILED_SHOWN);
+            if self.live {
+                more.push_str(" (ctrl+o for every command)");
+            }
+            let lead = format!("{PIPE}    ");
+            out.push(format!("{lead}{more}"));
+        }
+        out
+    }
+
+    pub fn failure(&self, c: &serde_json::Value) -> Vec<String> {
+        let obj = c.as_object().unwrap();
+        let args = obj
+            .get("args")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        let result = rv_str(obj, "result");
+        let (body, _, status) = bash_parts(result);
+        let lead = format!("{PIPE}    ");
+        let head = self.header("bash", &args, Some(&status), None, &lead);
+        let mut out = vec![head];
+        let hint = if !self.live {
+            ""
+        } else if self.width >= 56 {
+            " (ctrl+o for all of it)"
+        } else {
+            " (ctrl+o)"
+        };
+        for line in tail_lines(&body, FAILED_LINES, hint) {
+            out.push(format!("{PIPE}      {}", self.fit(&line, 9)));
+        }
+        out
+    }
+
+    pub fn group_detail(&self, g: &Commands) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (i, c) in g.calls.iter().enumerate() {
+            let obj = c.as_object().unwrap();
+            let args = obj
+                .get("args")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if i > 0 {
+                out.push(PIPE.to_string());
+            }
+            let result_str = obj.get("result").and_then(|v| v.as_str());
+            let (body, _ok) = if result_str.is_none() {
+                let running = g.calls.last().is_some_and(|x| x == c);
+                out.push(self.header("bash", &args, Some("running"), None, BRANCH));
+                (
+                    if running { self.output_so_far() } else { String::new() },
+                    true,
+                )
+            } else {
+                let (b, ok, status) = bash_parts(result_str.unwrap());
+                out.push(self.header("bash", &args, Some(&status), None, BRANCH));
+                (b, ok)
+            };
+            let cmd = rv_str(&args, "command").to_string();
+            for line in cmd.trim().lines().skip(1) {
+                out.push(format!("{PIPE}  {}", self.fit(&format!("  {}", crate::tui::expand_tabs(line, 4)), 5)));
+            }
+            if result_str.is_none() && body.trim().is_empty() {
+                continue;
+            }
+            let mut lines: Vec<String> = if body.trim_end_matches('\n').is_empty() {
+                Vec::new()
+            } else {
+                body.trim_end_matches('\n').lines().map(|s| s.to_string()).collect()
+            };
+            if lines.is_empty() {
+                lines = vec!["(no output)".to_string()];
+            }
+            if lines.len() > 500 {
+                let extra = lines.len() - 500;
+                lines.truncate(500);
+                lines.push(format!("… +{extra} lines"));
+            }
+            out.extend(self.elbow_lines(&lines, INDENT));
+        }
+        out
+    }
+
+    pub fn context_edit(&mut self, data: &serde_json::Map<String, serde_json::Value>) {
+        self.close_line();
+        self.gap("edit", false);
+        let who = if rv_str(data, "when") == "between turns" {
+            "You edited the context"
+        } else {
+            "The model edited its own context"
+        };
+        let v = serde_json::Value::Object(data.clone());
+        self.push(format!(" ◆ {who} · {}", edit_note(&v)));
+    }
+
+    pub fn images_viewed(&mut self, data: &serde_json::Map<String, serde_json::Value>) {
+        self.close_line();
+        self.gap("tool", false);
+        let t0 = data.get("tokens_before").and_then(|v| v.as_i64()).unwrap_or(0);
+        let meta = match data.get("tokens_after_est").and_then(|v| v.as_i64()) {
+            Some(t1) if t0 != 0 => Some(format!(
+                "≈{}{} tokens",
+                if t1 >= t0 { "+" } else { "-" },
+                kfmt((t1 - t0).unsigned_abs() as f64)
+            )),
+            _ => None,
+        };
+        let viewed = data
+            .get("viewed")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let parts = vec![
+            ("accent".to_string(), "◉ ".to_string()),
+            (String::new(), format!("Viewed {}", viewed_note(&viewed))),
+        ];
+        let empty = serde_json::Map::new();
+        self.push(self.header("view_image", &empty, meta.as_deref(), Some(parts), BRANCH));
+    }
+
+    pub fn cut_note(&mut self) {
+        let lead = format!("{PIPE}  ");
+        self.threaded(
+            "… the rest of this reply was not kept in the log (sessions before this version cut long replies)",
+            &lead,
+        );
+    }
+
+    pub fn replay(&mut self, entry: &serde_json::Map<String, serde_json::Value>) {
+        let k = rv_str(entry, "kind").to_string();
+        match k.as_str() {
+            "user" => {
+                let n = entry.get("images").and_then(|v| v.as_i64()).unwrap_or(0);
+                let atts = if n > 0 {
+                    vec![format!("{n} image{}", if n != 1 { "s" } else { "" })]
+                } else {
+                    Vec::new()
+                };
+                self.user(rv_str(entry, "text"), &atts);
+            }
+            "assistant" => {
+                self.close_line();
+                self.in_reply = false;
+                let text = format!("{}\n", rv_str(entry, "text"));
+                self.write(&text, "text");
+                self.close_line();
+                if entry.get("partial").is_some_and(|v| v.as_bool().unwrap_or(false)) {
+                    self.cut_note();
+                }
+            }
+            "finish" => {
+                self.in_reply = false;
+                let summary = rv_str(entry, "summary");
+                if !summary.trim().is_empty() {
+                    self.reply(summary, "ok");
+                }
+                if entry.get("partial").is_some_and(|v| v.as_bool().unwrap_or(false)) {
+                    self.cut_note();
+                }
+            }
+            "edit" => {
+                let mut data: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                data.insert("when".into(), serde_json::Value::String(if entry.get("you").is_some_and(|v| v.as_bool().unwrap_or(false)) { "between turns" } else { "" }.into()));
+                for key in ["before", "after", "tokens_before", "tokens_after_est", "images_before", "images_after", "viewed"] {
+                    data.insert(key.into(), entry.get(key).cloned().unwrap_or(serde_json::Value::Null));
+                }
+                let viewed = data.get("viewed").is_some_and(|v| v.as_array().is_some_and(|a| !a.is_empty()));
+                if viewed {
+                    self.images_viewed(&data);
+                } else {
+                    self.context_edit(&data);
+                }
+            }
+            "compaction" | "compaction_failed" => {
+                let v = serde_json::Value::Object(entry.clone());
+                let note = compaction_note(&v);
+                self.notice(&note);
+            }
+            "interrupt" => self.interrupted(),
+            "turn_end" => {
+                let status = entry.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                if !["", "replied", "done"].contains(&status) {
+                    let text = format!("{status}: {}", rv_str(entry, "summary"))
+                        .trim_end_matches(": ")
+                        .trim_end_matches(':')
+                        .trim_end()
+                        .to_string();
+                    self.close_turn(&text);
+                }
+            }
+            "bash" => {
+                let args = entry.get("args").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let truncated = args.contains_key("_truncated");
+                let stopped = entry.get("stopped").is_some_and(|v| v.as_bool().unwrap_or(false));
+                let result = entry.get("result").cloned().unwrap_or(serde_json::Value::Null);
+                if stopped && result.is_null() && !truncated {
+                    self.tool_start("bash", args.clone());
+                    self.tool_end("bash", &args, STOPPED);
+                } else if result.is_object() && !truncated {
+                    let tail = if result.get("killed").is_some_and(|v| v.as_bool().unwrap_or(false)) {
+                        let dur = result.get("duration_s").map(crate::export::py_str_value).unwrap_or_default();
+                        format!("[killed after {dur}s timeout]")
+                    } else {
+                        let code = result.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let dur = result.get("duration_s").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        format!("[exit {code}, {dur:.1}s]")
+                    };
+                    let out = crate::export::bash_output(&serde_json::Value::Object(entry.clone()));
+                    self.tool_start("bash", args.clone());
+                    self.tool_end("bash", &args, &format!("{}\n{tail}", out.trim_end_matches('\n')));
+                } else if !truncated {
+                    self.gap("tool", false);
+                    let r = result.as_object().cloned().unwrap_or_default();
+                    let ok = rv_obj_ok(&r);
+                    let meta = if ok && !r.is_empty() { None } else { Some("failed") };
+                    self.push(self.header("bash", &args, meta, None, BRANCH));
+                }
+            }
+            "apply_patch" | "view_image" => {
+                let args_obj = entry.get("args").and_then(|v| v.as_object()).cloned().unwrap_or_default();
+                let truncated = args_obj.contains_key("_truncated");
+                let r = entry
+                    .get("result")
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                let ok = r.get("ok").is_none_or(|v| !v.as_bool().unwrap_or(true) == false);
+                let args = if truncated {
+                    let mut m = serde_json::Map::new();
+                    m.insert("command".into(), args_obj.get("_truncated").cloned().unwrap_or(serde_json::Value::Null));
+                    m
+                } else {
+                    args_obj
+                };
+                self.gap("tool", false);
+                let meta = if ok && !r.is_empty() { None } else { Some("failed") };
+                self.push(self.header(&k, &args, meta, None, BRANCH));
+            }
+            _ => {}
+        }
+    }
+
+    /// The observer entry point (upstream `Renderer.__call__`).
+    pub fn call(&mut self, kind: &str, data: &serde_json::Value) {
+        let obj = data.as_object();
+        let get = |key: &str| -> String {
+            obj.and_then(|o| o.get(key))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        match kind {
+            "model_call" => {
+                self.settle(true);
+                self.in_reply = false;
+                self.retrying = None;
+                self.heard = false;
+                self.phase = Some("thinking".to_string());
+                self.phase_t0 = now_secs();
+                self.call_state = Some((self.printed, self.last_kind.clone(), self.in_reply, self.stream_chars));
+            }
+            "retry" => {
+                if let Some(o) = obj {
+                    self.retry(o, false);
+                }
+            }
+            "transport_fallback" => {
+                let mut o: serde_json::Map<String, serde_json::Value> = serde_json::Map::new();
+                o.insert("reason".into(), serde_json::Value::String(get("message")));
+                o.insert("detail".into(), serde_json::Value::String(get("detail")));
+                o.insert("wait_s".into(), serde_json::json!(0));
+                self.retry(&o, true);
+            }
+            "stream" => {
+                self.retrying = None;
+                self.heard = true;
+                let event = get("event");
+                let d = obj
+                    .and_then(|o| o.get("data"))
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                match event.as_str() {
+                    "response.output_text.delta" => {
+                        self.settle(true);
+                        let delta = rv_str(&d, "delta").to_string();
+                        self.stream_chars += delta.chars().count();
+                        self.write(&delta, "text");
+                    }
+                    "response.reasoning_summary_part.added" => self.settle(true),
+                    "response.reasoning_summary_text.delta" => {
+                        let delta = rv_str(&d, "delta").to_string();
+                        self.stream_chars += delta.chars().count();
+                        self.summary.push_str(&delta);
+                        self.find_title(false);
+                    }
+                    "response.reasoning_summary_part.done" => self.find_title(true),
+                    "response.output_item.done" | "response.completed" => {
+                        self.settle(true);
+                        if self.open.is_some() {
+                            self.close_line();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "tool_start" => {
+                self.settle(true);
+                self.tool_file = obj
+                    .and_then(|o| o.get("output"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                self.tail_key = None;
+                self.tail_cache.clear();
+                let args = obj
+                    .and_then(|o| o.get("args"))
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                self.tool_start(&get("name"), args);
+            }
+            "tool_end" => {
+                let args = obj
+                    .and_then(|o| o.get("args"))
+                    .and_then(|v| v.as_object())
+                    .cloned()
+                    .unwrap_or_default();
+                let result = obj
+                    .and_then(|o| o.get("result"))
+                    .map(|v| crate::export::py_str_value(v))
+                    .unwrap_or_default();
+                self.tool_end(&get("name"), &args, &result);
+            }
+            "compaction_start" => {}
+            "compaction" | "compaction_failed" => {
+                let note = compaction_note(data);
+                self.notice(&note);
+            }
+            "transcript_edit" => {
+                let o = obj.cloned().unwrap_or_default();
+                if o.get("viewed").is_some_and(|v| v.as_bool().unwrap_or(false)) {
+                    self.images_viewed(&o);
+                } else {
+                    self.context_edit(&o);
+                }
+            }
+            "delivered" => {
+                let text = get("text");
+                self.user(&text, &[]);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn rv_obj_ok(r: &serde_json::Map<String, serde_json::Value>) -> bool {
+    // replay bash branch: ok = exit_code == 0 and not killed
+    let killed = r.get("killed").is_some_and(|v| v.as_bool().unwrap_or(false));
+    r.get("exit_code").and_then(|v| v.as_i64()) == Some(0) && !killed
 }
 
 // ---- meter.py pure utilities ----
@@ -1630,6 +2921,57 @@ pub fn models_reply(cfg: &serde_json::Value) -> Result<serde_json::Value, Models
 
 /// How a level is called: "none" is thinking off, and a model that only turns
 /// thinking on or off has on/off.
+/// `difflib.get_close_matches`: the *n* possibilities scoring at least
+/// *cutoff* by SequenceMatcher's ratio, best first.
+pub fn close_matches(word: &str, possibilities: &[String], n: usize, cutoff: f64) -> Vec<String> {
+    let mut scored: Vec<(f64, String)> = possibilities
+        .iter()
+        .filter_map(|p| {
+            let r = seq_ratio(word, p);
+            (r >= cutoff).then(|| (r, p.clone()))
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.partial_cmp(&a.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.1.cmp(&a.1))
+    });
+    scored.truncate(n);
+    scored.into_iter().map(|(_, s)| s).collect()
+}
+
+fn seq_ratio(a: &str, b: &str) -> f64 {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let total = a.len() + b.len();
+    if total == 0 {
+        return 1.0;
+    }
+    2.0 * seq_matches(&a, &b) as f64 / total as f64
+}
+
+fn seq_matches(a: &[char], b: &[char]) -> usize {
+    let (mut bi, mut bj, mut bk) = (0usize, 0usize, 0usize);
+    for i in 0..a.len() {
+        for j in 0..b.len() {
+            let mut k = 0;
+            while i + k < a.len() && j + k < b.len() && a[i + k] == b[j + k] {
+                k += 1;
+            }
+            if k > bk {
+                bi = i;
+                bj = j;
+                bk = k;
+            }
+        }
+    }
+    if bk == 0 {
+        0
+    } else {
+        bk + seq_matches(&a[..bi], &b[..bj]) + seq_matches(&a[bi + bk..], &b[bj + bk..])
+    }
+}
+
 pub fn effort_label(effort: &str, offered: &[String]) -> String {
     if effort == "none" {
         "off".into()
@@ -2480,6 +3822,158 @@ mod tests {
         assert_eq!(rows[0].0, "(no title)");
         assert!(rows[0].1.contains("1 call ·") || rows[0].1.ends_with("1 call"), "{}", rows[0].1);
         assert!(!rows[0].1.contains('$'));
+    }
+
+    #[test]
+    fn test_bash_parts_upstream() {
+        assert_eq!(bash_parts("out\n[exit 0, 1.2s]"), ("out".to_string(), true, "1.2s".to_string()));
+        assert_eq!(
+            bash_parts("out\nerr\n[exit 1, 0.2s]"),
+            ("out\nerr".to_string(), false, "exit 1 · 0.2s".to_string())
+        );
+        assert_eq!(bash_parts("plain"), ("plain".to_string(), false, "not run".to_string()));
+        assert_eq!(bash_parts("[exit 0, 0.1s]"), ("".to_string(), true, "0.1s".to_string()));
+        assert_eq!(bash_parts("[stopped]"), ("".to_string(), false, "stopped".to_string()));
+        assert_eq!(bash_parts(""), ("".to_string(), false, "not run".to_string()));
+    }
+
+    fn renderer_at(width: usize) -> Renderer {
+        Renderer::new(width, 24, false, "titles", Path::new("/tmp"))
+    }
+
+    #[test]
+    fn test_renderer_doing_and_title() {
+        let mut r = renderer_at(80);
+        assert_eq!(r.doing(100.0), "Thinking");
+        r.phase = Some("writing".to_string());
+        assert_eq!(r.doing(100.0), "Writing");
+        // waiting-for-server note only while thinking, unheard, past WAIT_NOTE_S
+        r.phase = Some("thinking".to_string());
+        r.phase_t0 = 0.0;
+        r.heard = false;
+        assert_eq!(r.doing(100.0), "Waiting for the server to answer");
+        r.heard = true;
+        assert_eq!(r.doing(100.0), "Thinking");
+        // retry countdown
+        r.retrying = Some("connection cut: slow".to_string());
+        r.retry_until = 110.0;
+        assert_eq!(r.doing(100.0), "Retrying in 10s · connection cut: slow");
+        r.retry_until = 99.0;
+        assert_eq!(r.doing(100.0), "Retrying now · connection cut: slow");
+        r.retrying = None;
+        // bold title from the reasoning summary wins over the phase word
+        r.summary = "**Clarifying the ask**  because reasons".to_string();
+        r.find_title(false);
+        assert_eq!(r.title.as_deref(), Some("Clarifying the ask"));
+        assert_eq!(r.doing(100.0), "Clarifying the ask");
+        // settle prints the past-tense line in titles mode
+        r.settle(true);
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.starts_with(" ◇ ")), "{lines:?}");
+        assert_eq!(r.title, None);
+    }
+
+    #[test]
+    fn test_renderer_stream_reply_blocks() {
+        let mut r = renderer_at(80);
+        r.call("model_call", &serde_json::json!({}));
+        r.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "Hello "}}));
+        r.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "world\n\n\nsecond para\n"}}));
+        r.call("stream", &serde_json::json!({"event": "response.completed", "data": {}}));
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("Hello world")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("second para")), "{lines:?}");
+        // first reply line hangs off a branch; later blocks a pipe
+        assert!(lines.iter().any(|l| l.starts_with(BRANCH)), "{lines:?}");
+        assert_eq!(r.stream_chars, "Hello world\n\n\nsecond para\n".chars().count());
+    }
+
+    #[test]
+    fn test_renderer_code_fence_stays_together() {
+        let mut r = renderer_at(80);
+        r.write("before\n```rust\nlet x = 1;\n\nlet y = 2;\n```\nafter\n", "text");
+        r.close_line();
+        let lines = r.take_lines();
+        let joined = lines.join("\n");
+        assert!(joined.contains("let x = 1;"), "{joined}");
+        assert!(joined.contains("let y = 2;"), "{joined}");
+        assert!(joined.contains("before"), "{joined}");
+        assert!(joined.contains("after"), "{joined}");
+        assert_eq!(r.fence, false);
+    }
+
+    #[test]
+    fn test_renderer_retry_status() {
+        let mut r = renderer_at(80);
+        r.partial = "half a reply".to_string();
+        r.open = Some("text".to_string());
+        let data = serde_json::json!({
+            "reason": "connection refused", "attempt": 2, "max_retries": 5, "wait_s": 1.5
+        });
+        r.retry(data.as_object().unwrap(), false);
+        assert_eq!(
+            r.retrying.as_deref(),
+            Some("connection refused: is the server running at the server? · stream retry 2/5")
+        );
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("retrying in 1.5s (retry 2/5)")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("cut off")), "{lines:?}");
+        assert_eq!(r.open, None);
+    }
+
+    #[test]
+    fn test_renderer_tool_header_and_output() {
+        let mut r = renderer_at(80);
+        let args = serde_json::json!({"command": "ls -la\nsecond line", "timeout_s": 30});
+        r.tool_start("bash", args.as_object().unwrap().clone());
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.starts_with(BRANCH) && l.contains("$ ls -la")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("+1 line") && l.contains("timeout 30s")), "{lines:?}");
+        // non-live tool_end: no header line, output with status when failed
+        r.tool_end("bash", args.as_object().unwrap(), "oops\n[exit 2, 0.3s]");
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("oops")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("exit 2 · 0.3s")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("$ ls")), "{lines:?}");
+    }
+
+    #[test]
+    fn test_renderer_output_truncation() {
+        let mut r = renderer_at(80);
+        let body: Vec<String> = (0..20).map(|i| format!("l{i}")).collect();
+        r.output_lines(&body.join("\n"), "", INDENT, 6);
+        let lines = r.take_lines();
+        // head 3 + … +N + tail 2, each elbow-prefixed
+        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert!(lines[3].contains("… +15 lines"), "{lines:?}");
+        assert!(lines[5].contains("l19"), "{lines:?}");
+    }
+
+    #[test]
+    fn test_renderer_group_summary() {
+        let mut r = Renderer::new(80, 24, true, "titles", Path::new("/tmp"));
+        let a1 = serde_json::json!({"command": "true"});
+        let a2 = serde_json::json!({"command": "false"});
+        r.tool_start("bash", a1.as_object().unwrap().clone());
+        r.tool_start("bash", a2.as_object().unwrap().clone());
+        r.tool_end("bash", a1.as_object().unwrap(), "\n[exit 0, 0.1s]");
+        r.tool_end("bash", a2.as_object().unwrap(), "boom\n[exit 1, 0.2s]");
+        r.take_lines();
+        r.end_group();
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("Ran 2 shell commands") || l.contains("2 shell commands")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("1 failed")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("boom")), "{lines:?}");
+    }
+
+    #[test]
+    fn test_close_matches_difflib_order() {
+        let pool: Vec<String> =
+            ["ape", "applepie", "peach", "pinnaple"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(close_matches("apple", &pool, 3, 0.4), vec!["applepie", "ape", "pinnaple"]);
+        assert!(close_matches("zzzz", &pool, 3, 0.4).is_empty());
+        assert_eq!(close_matches("apple", &pool, 3, 0.99), Vec::<String>::new());
+        assert_eq!(close_matches("ape", &pool, 1, 0.0), vec!["ape"]);
     }
 
     #[test]

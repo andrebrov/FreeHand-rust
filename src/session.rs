@@ -14,6 +14,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static SETTINGS_MUTEX: Mutex<()> = Mutex::new(());
 
+pub const TRASHED_AT: &str = ".trashed-at";
+pub const DISPLAY_NOTE: &str = "\n## Displaying images\n\nIn the web and desktop interfaces, show a local image in your reply with `![description](path/to/image.png)`.\nPaths can be absolute or relative to the working directory. Images must be in the working directory, session directory,\nor system temporary directory. Adding an image to your transcript lets you inspect it; it does not display it in your\nreply.\n";
+pub const INTERACTIVE_NOTE: &str = "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
+
 /// Provider settings that belong to a connection profile.
 pub const PROVIDER_SETTINGS: [&str; 9] = [
     "model", "api_base", "auth", "api_key_env", "request_extra", "context_window",
@@ -75,7 +79,8 @@ pub fn places() -> &'static HashMap<&'static str, (&'static str, &'static str)> 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SessionInfo {
     pub cwd: Option<String>,
-    pub created: Option<String>,
+    // Written as an RFC3339 string by `new_session` and as epoch seconds by `create`.
+    pub created: Option<Value>,
     pub mode: Option<String>,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -304,7 +309,7 @@ pub fn new_session(cwd: &Path) -> Result<PathBuf> {
     util::write_json(&root.join("config.json"), &cfg.merged_value())?;
     let info = SessionInfo {
         cwd: Some(cwd.display().to_string()),
-        created: Some(chrono::Utc::now().to_rfc3339()),
+        created: Some(Value::String(chrono::Utc::now().to_rfc3339())),
         mode: Some("terminal".into()),
         extra: Default::default(),
     };
@@ -559,6 +564,66 @@ pub fn set_title(d: &Path, title: &str) -> Result<()> {
         m.insert("title".to_string(), json!(title));
     }
     util::write_json(&path, &data)?;
+    Ok(())
+}
+
+/// Take a session out of every list by moving it to trash/ under Freehand's home (as the web's delete does):
+/// not deleted, so a mistake can be undone by moving it back. Refused while a turn runs in it elsewhere.
+pub fn trash(d: &Path) -> Result<PathBuf> {
+    let name = d
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let state = d.join(".state");
+    fs::create_dir_all(&state)?;
+    let file = fs::OpenOptions::new().create(true).append(true).open(state.join("session.lock"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            anyhow::bail!(
+                "the model is working in that session in another Freehand; stop it there first"
+            );
+        }
+    }
+    let trash_dir = config::home().join("trash");
+    fs::create_dir_all(&trash_dir)?;
+    let mut target = trash_dir.join(&name);
+    if target.exists() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        target = trash_dir.join(format!("{name}-{now}"));
+    }
+    // Write the timestamp before the session becomes visible to gc.
+    let _ = fs::File::create(d.join(TRASHED_AT));
+    move_tree(d, &target)?;
+    Ok(target)
+}
+
+fn move_tree(src: &Path, dst: &Path) -> Result<()> {
+    if fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            let to = dst.join(entry.file_name());
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                copy_tree(&entry.path(), &to)?;
+            } else if ft.is_symlink() {
+                let link = fs::read_link(entry.path())?;
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&link, &to)?;
+            } else {
+                fs::copy(entry.path(), &to)?;
+            }
+        }
+        Ok(())
+    }
+    copy_tree(src, dst)?;
+    fs::remove_dir_all(src)?;
     Ok(())
 }
 
@@ -1106,6 +1171,10 @@ pub fn new_config(cwd: &Path, interactive: bool, overrides: Option<&Value>) -> V
 
 /// Create a new session directory under sessions_dir().
 pub fn create(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, project: bool, worktree: Option<&Value>) -> Result<PathBuf> {
+    create_with_web(cwd, interactive, overrides, project, worktree, false)
+}
+
+pub fn create_with_web(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, project: bool, worktree: Option<&Value>, web: bool) -> Result<PathBuf> {
     use std::time::SystemTime;
     let sid = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs().to_string() + "-" + &uuid::Uuid::new_v4().simple().to_string()[..6];
     let d = sessions_dir().join(&sid);
@@ -1120,8 +1189,11 @@ pub fn create(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, 
     };
     let prompt = crate::PROMPT;
     let mut prompt_with_note = prompt.to_string();
+    if web {
+        prompt_with_note += DISPLAY_NOTE;
+    }
     if interactive {
-        prompt_with_note += "\nThis is an interactive session with a person. A reply without a tool call ends your turn and is shown to them; their next message continues the session.\n";
+        prompt_with_note += INTERACTIVE_NOTE;
     }
     fs::write(d.join("prompt.md"), prompt_with_note)?;
     let config = new_config(&cwd, interactive, overrides);
@@ -1151,6 +1223,282 @@ pub fn create(cwd: Option<&Path>, interactive: bool, overrides: Option<&Value>, 
     }
     fs::write(d.join("session.json"), serde_json::to_string_pretty(&Value::Object(info))? + "\n")?;
     Ok(d)
+}
+
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)?.flatten() {
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if from.is_dir() {
+            copy_tree(&from, &to)?;
+        } else {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// A new session in *d*'s folder holding its conversation, titled "… (branch)"; *d* is left as it is.
+pub fn fork(d: &Path) -> Result<PathBuf> {
+    let src = info(d);
+    let cwd = src
+        .get("cwd")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let interactive = src.get("interactive").and_then(Value::as_bool).unwrap_or(true);
+    let project = project_path(&src).is_some();
+    let new = create(Some(&cwd), interactive, None, project, None)?;
+    for name in ["config.json", "prompt.md", "snapshots.json"] {
+        let from = d.join(name);
+        if from.exists() {
+            fs::copy(&from, new.join(name))?;
+        }
+    }
+    for name in ["images", "snapshots.git"] {
+        let from = d.join(name);
+        if from.is_dir() {
+            copy_tree(&from, &new.join(name))?;
+        }
+    }
+    fs::create_dir_all(new.join("log"))?;
+    let journal = d.join("log").join("journal.jsonl");
+    if journal.exists() {
+        fs::copy(&journal, new.join("log").join("journal.jsonl"))?;
+    }
+    let messages = util::read_json(&d.join("messages.json"))?.unwrap_or_else(|| json!([]));
+    util::write_json(&new.join("messages.json"), &messages)?;
+    let mut meta = util::read_json(&d.join(".state").join("meta.json"))?.unwrap_or_else(|| json!({}));
+    if let Some(obj) = meta.as_object_mut() {
+        obj.insert("status".to_string(), json!("idle"));
+        obj.insert("finish_summary".to_string(), Value::Null);
+    }
+    fs::create_dir_all(new.join(".state"))?;
+    util::write_json(&new.join(".state").join("meta.json"), &meta)?;
+    let items = util::read_json(&d.join("transcript.json"))?
+        .and_then(|v| v.get("items").cloned())
+        .unwrap_or_else(|| json!([]));
+    let mut copy = crate::agent::Agent::new(&new);
+    copy.log_to_stderr = false;
+    copy.start();
+    if let Some(arr) = items.as_array() {
+        copy.items = arr.clone();
+    }
+    copy.save_transcript(true);
+    copy.save_meta();
+    let title = title(d);
+    let branched = if title.ends_with("(branch)") {
+        title
+    } else {
+        format!("{title} (branch)")
+    };
+    set_title(&new, &branched)?;
+    Ok(new)
+}
+
+pub fn set_default_provider(name: &str, extra: Option<&Value>) -> Result<Vec<String>> {
+    let _unlock = _settings_lock();
+    let mut data = read_settings()?;
+    let empty = Value::Object(Default::default());
+    let extra_ref = extra.unwrap_or(&empty);
+    let (updated, dropped) = crate::connections::switch_provider(&mut data, name, extra_ref)?;
+    write_settings(&updated)?;
+    Ok(dropped)
+}
+
+fn fmt_commas_num(n: i64) -> String {
+    let negative = n < 0;
+    let mut digits = n.unsigned_abs().to_string();
+    let mut out = String::new();
+    while digits.len() > 3 {
+        let cut = digits.len() - 3;
+        out = format!(",{}{}", &digits[cut..], out);
+        digits.truncate(cut);
+    }
+    format!("{}{}{}", if negative { "-" } else { "" }, digits, out)
+}
+
+/// The whole session as Markdown, from its journal (upstream `export_markdown`).
+pub fn export_markdown(d: &Path) -> String {
+    export_markdown_with(d, 60)
+}
+
+pub fn export_markdown_with(d: &Path, max_output_lines: usize) -> String {
+    let s = info(d);
+    let meta = s.get("meta").cloned().unwrap_or(json!({}));
+    let cfg: Value = fs::read(d.join("config.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or(json!({}));
+    let title = s.get("title").and_then(Value::as_str).unwrap_or("");
+    let title = if title.is_empty() {
+        d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        title.to_string()
+    };
+    let dir_name = d.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut out: Vec<String> = vec![
+        format!("# {title}"),
+        String::new(),
+        format!(
+            "Freehand session `{}` · {} · {} {} · started {}",
+            dir_name,
+            s.get("cwd").and_then(Value::as_str).unwrap_or(""),
+            cfg.get("provider").and_then(Value::as_str).unwrap_or("openai-responses"),
+            cfg.get("model").and_then(Value::as_str).unwrap_or(""),
+            s.get("created").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default()
+        ),
+        String::new(),
+    ];
+    let fence = "````";
+    let mut open_console = false;
+    let known = crate::export::known_calls(d);
+    for ev in crate::export::journal(d) {
+        let kind = ev.get("kind").and_then(Value::as_str).unwrap_or("");
+        if open_console && matches!(kind, "user" | "assistant" | "tool_call" | "transcript_edit" | "interrupt") {
+            out.push(fence.to_string());
+            out.push(String::new());
+            open_console = false;
+        }
+        match kind {
+            "user" if !crate::export::py_truthy(&ev.get("context_only").cloned().unwrap_or(Value::Null)) => {
+                let text = crate::export::user_text(ev.get("text").and_then(Value::as_str).unwrap_or(""));
+                let heading = if crate::export::py_truthy(&ev.get("queued").cloned().unwrap_or(Value::Null)) {
+                    "## You (queued while the model worked)"
+                } else {
+                    "## You"
+                };
+                out.push(heading.to_string());
+                out.push(String::new());
+                out.push(text);
+                out.push(String::new());
+            }
+            "user" => {
+                out.push("## You (shared)".to_string());
+                out.push(String::new());
+                out.push(fence.to_string());
+                out.push("text".to_string());
+                out.push(ev.get("text").and_then(Value::as_str).unwrap_or("").to_string());
+                out.push(fence.to_string());
+                out.push(String::new());
+            }
+            "assistant" if ev.get("text").and_then(Value::as_str).is_some_and(|t| !t.is_empty()) => {
+                out.push("## Model".to_string());
+                out.push(String::new());
+                out.push(ev.get("text").and_then(Value::as_str).unwrap_or("").to_string());
+                out.push(String::new());
+            }
+            "tool_call" => {
+                let args = crate::export::tool_args(ev.get("args").and_then(Value::as_str).unwrap_or(""), &known);
+                let tool = ev.get("tool").and_then(Value::as_str).unwrap_or("");
+                match tool {
+                    "bash" => {
+                        out.push(format!("{fence}console"));
+                        out.push(format!("$ {}", args.get("command").and_then(Value::as_str).unwrap_or("")));
+                        open_console = true;
+                    }
+                    "apply_patch" => {
+                        out.push(format!("{fence}diff"));
+                        out.push(args.get("patch").and_then(Value::as_str).unwrap_or("").trim().to_string());
+                        out.push(fence.to_string());
+                        out.push(String::new());
+                    }
+                    "finish" => {
+                        out.push(format!("**Finished:** {}", args.get("summary").and_then(Value::as_str).unwrap_or("")));
+                        out.push(String::new());
+                    }
+                    _ => {
+                        out.push(format!("`{tool}` {}", crate::export::py_json_dumps(&args)));
+                        out.push(String::new());
+                    }
+                }
+            }
+            "tool_result" if ev.get("tool").and_then(Value::as_str) == Some("bash") => {
+                if !open_console {
+                    out.push(format!("{fence}console"));
+                }
+                let text = ev
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .and_then(|p| fs::read_to_string(p).ok())
+                    .map(|t| t.split_once('\n').map(|(_, r)| r.to_string()).unwrap_or(t))
+                    .unwrap_or_default();
+                let mut body: Vec<String> = text.trim_end_matches('\n').lines().map(|s| s.to_string()).collect();
+                if body.len() > max_output_lines {
+                    let half = max_output_lines / 2;
+                    let tail: Vec<String> = if half > 0 { body.split_off(body.len() - half) } else { Vec::new() };
+                    body.truncate(half);
+                    body.push(format!("… {} lines …", body.len() + tail.len()));
+                    body.extend(tail);
+                }
+                let status = if crate::export::py_truthy(&ev.get("killed").cloned().unwrap_or(Value::Null)) {
+                    "killed (timeout)".to_string()
+                } else {
+                    format!("exit {}", ev.get("exit_code").map(|v| v.to_string()).unwrap_or_default())
+                };
+                let dur = ev.get("duration_s").map(|v| v.to_string()).unwrap_or_default();
+                out.extend(body);
+                out.push(format!("[{status}, {dur}s]"));
+                out.push(fence.to_string());
+                out.push(String::new());
+                open_console = false;
+            }
+            "transcript_edit" if ev.get("viewed").is_some_and(|v| !v.is_null()) => {
+                let viewed: &[Value] = ev.get("viewed").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
+                out.push(format!("> ◉ The model viewed {}", crate::ui::viewed_note(viewed)));
+                out.push(String::new());
+            }
+            "transcript_edit" => {
+                let who = if ev.get("when").and_then(Value::as_str) == Some("between turns") {
+                    "You edited"
+                } else {
+                    "The model edited"
+                };
+                let mut merged = ev.clone();
+                if let Some(o) = merged.as_object_mut() {
+                    o.insert("before".to_string(), ev.get("items_before").cloned().unwrap_or(Value::Null));
+                    o.insert("after".to_string(), ev.get("items_after").cloned().unwrap_or(Value::Null));
+                }
+                out.push(format!("> ↺ {who} the context: {}", crate::ui::edit_note(&merged)));
+                out.push(String::new());
+            }
+            "interrupt" => {
+                out.push("> ⏹ interrupted".to_string());
+                out.push(String::new());
+            }
+            _ => {}
+        }
+    }
+    if open_console {
+        out.push(fence.to_string());
+        out.push(String::new());
+    }
+    if let Some(m) = meta.as_object() {
+        if !m.is_empty() {
+            let input = m.get("input_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let cached_tokens = m.get("cached_tokens").and_then(Value::as_i64).unwrap_or(0);
+            let cached = if input != 0 { 100.0 * cached_tokens as f64 / input as f64 } else { 0.0 };
+            let cost_part = if m.get("cost_known").map(|v| crate::export::py_truthy(v)).unwrap_or(true) {
+                format!("${:.2} at API prices", m.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0))
+            } else {
+                "cost unknown".to_string()
+            };
+            out.push("---".to_string());
+            out.push(String::new());
+            out.push(format!(
+                "{} model calls · {} tool calls · input {} tokens ({:.0}% cached) · output {} · {}",
+                m.get("model_calls").and_then(Value::as_i64).unwrap_or(0),
+                m.get("tool_calls").and_then(Value::as_i64).unwrap_or(0),
+                fmt_commas_num(input),
+                cached,
+                fmt_commas_num(m.get("output_tokens").and_then(Value::as_i64).unwrap_or(0)),
+                cost_part
+            ));
+            out.push(String::new());
+        }
+    }
+    out.join("\n")
 }
 
 /// Write JSON through a temporary file, so an interrupted write leaves the old file (upstream

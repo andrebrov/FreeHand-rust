@@ -4,8 +4,9 @@
 //! `ensure` (reuse a running server of this build, keep an older busy one, replace an older idle one, otherwise
 //! spawn `freehand web --daemon` in its own session and wait for it to write `web.json`).
 //!
-//! `serve()` is deliberately not ported yet: it runs `server.make_server`, and `server.py` has no Rust port.
-//! `write_state_at`/`clear_state_at` extract the state-file half of `serve()` so it exists when the server lands.
+//! `serve()` runs the server (`server::WebServer` on an ephemeral port), publishes `web.json`, ends itself
+//! after `IDLE_S` idle, and on the way out stops every controller so each transcript is left closed and removes
+//! its state file. `write_state_at`/`clear_state_at` are the state-file halves of it that tests exercise directly.
 //! Seams mirror upstream tests monkeypatching `daemon._call`, `daemon.read_state` and `subprocess.Popen`:
 //! `ensure_with` takes the home dir, build and version explicitly plus call/spawn closures, and `*_at`
 //! variants root filesystem access at explicit homes so tests never touch the real one or mutate env.
@@ -16,6 +17,8 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// How long a spawned server may take to write `web.json` and answer a ping.
@@ -435,6 +438,51 @@ where
     Err(DaemonError::StartFailed {
         message: format!("the background server did not start; see {}{detail}", log_path.display()),
     })
+}
+
+
+/// Run as the background server: say where in `web.json` (readable by this account only), end when idle.
+pub fn serve(cwd: &Path) -> std::io::Result<()> {
+    use crate::server::{install_signal_shutdown, WebServer};
+    let build = build_id();
+    let server = WebServer::bind(cwd, 0)?;
+    server.hub.set_build(build.clone());
+    let pid = std::process::id();
+    let state = json!({
+        "url": server.address(),
+        "token": server.hub.token,
+        "pid": pid,
+        "build": build,
+        "version": crate::VERSION,
+        "started": server.hub.started,
+    });
+    write_state_at(&config::home(), &state)?;
+
+    install_signal_shutdown(server.shutdown_flag());
+    let hub = server.hub.clone();
+    let flag = server.shutdown_flag();
+    let idle = idle_s();
+    let watch_hub = hub.clone();
+    let watch_flag = flag.clone();
+    std::thread::spawn(move || {
+        let nap = Duration::from_secs_f64((idle / 4.0).min(30.0).max(0.05));
+        while !watch_flag.load(Ordering::SeqCst) {
+            std::thread::sleep(nap);
+            if watch_hub.idle_for() >= idle {
+                watch_flag.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    });
+    server.hub.set_on_shutdown(Arc::new({
+        let flag = server.shutdown_flag();
+        move || flag.store(true, Ordering::SeqCst)
+    }));
+
+    server.serve();
+    server.close();
+    clear_state_at(&config::home(), pid as i64);
+    Ok(())
 }
 
 #[cfg(test)]

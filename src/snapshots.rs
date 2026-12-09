@@ -466,6 +466,12 @@ impl Snapshots {
         Ok(())
     }
 
+    /// Write the checkpoint index as given (upstream's `snaps._save(entries)`; /undo drops the
+    /// last checkpoint this way when nothing changed since it).
+    pub fn save_entries(&self, entries: &[Entry]) -> Result<(), SnapshotError> {
+        self._save(entries)
+    }
+
     fn _commit(&mut self, message: &str) -> Result<String, SnapshotError> {
         let _guard = self.locked();
         if !self.git_dir.join("HEAD").exists() {

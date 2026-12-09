@@ -555,11 +555,29 @@ impl Broker {
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         let lease = OpenOptions::new().create(true).append(true)
             .open(state.join("acp.lock")).map_err(|e| e.to_string())?;
-        let flocked = unsafe {
-            libc::flock({
-                use std::os::unix::io::AsRawFd;
-                lease.as_raw_fd()
-            }, libc::LOCK_EX | libc::LOCK_NB)
+        // A flock lives on the open file description, and a just-forked worker
+        // briefly holds a duplicate of this fd, so the lock can outlive the
+        // previous broker's close() by a few milliseconds; flock can also be
+        // interrupted (Python's fcntl.flock retries EINTR per PEP 475). Retry
+        // briefly on both, then report upstream's error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let flocked = loop {
+            let rc = unsafe {
+                libc::flock({
+                    use std::os::unix::io::AsRawFd;
+                    lease.as_raw_fd()
+                }, libc::LOCK_EX | libc::LOCK_NB)
+            };
+            if rc == 0 {
+                break rc;
+            }
+            match std::io::Error::last_os_error().raw_os_error() {
+                Some(libc::EINTR) => continue,
+                Some(libc::EWOULDBLOCK) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                _ => break rc,
+            }
         };
         if flocked != 0 {
             return Err("This session is already connected to another ACP client.".to_string());
