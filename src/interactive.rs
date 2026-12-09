@@ -100,6 +100,7 @@ struct Ui {
     files: RefCell<inputs::FileIndex>,
     picker: Option<Picker>,
     pending_rename: Option<PathBuf>,
+    ctrl_x: bool,
     resume_everywhere: bool,
     models_pending: bool,
     pending_model_key: Option<(String, String)>,
@@ -135,6 +136,17 @@ fn save_config(agent: &Agent) -> Result<()> {
         }
     }
     util::write_json(&agent.h.join("config.json"), &value).map(|_| ())
+}
+
+fn shlex_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', "'\"'\"'"))
+    }
 }
 
 fn workdir_of(agent: &Agent) -> PathBuf {
@@ -1872,6 +1884,81 @@ impl Ui {
         }
     }
 
+    /// Hand the terminal to a child program (the editor) and take it back,
+    /// drawn whole afterwards (upstream `run_in_terminal` + the alt-screen
+    /// rewrite in `edit_in_editor`'s finally).
+    fn suspend_terminal(&self) {
+        let _ = disable_raw_mode();
+        let mut out = std::io::stdout();
+        let _ = execute!(
+            out,
+            crossterm::event::DisableMouseCapture,
+            crossterm::event::DisableBracketedPaste,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
+        let _ = out.flush();
+    }
+
+    fn resume_terminal(&self) {
+        let mut out = std::io::stdout();
+        let _ = execute!(
+            out,
+            EnterAlternateScreen,
+            crossterm::event::EnableBracketedPaste
+        );
+        if self.mouse_capture {
+            let _ = execute!(out, EnableMouseCapture);
+        }
+        let _ = out.flush();
+        let _ = enable_raw_mode();
+    }
+
+    /// Ctrl-G / Ctrl-X Ctrl-E: the message in $VISUAL or $EDITOR, the cursor
+    /// at its end where the editor takes a line; what is saved comes back
+    /// into the input to read over and send (upstream `edit_in_editor`).
+    fn edit_in_editor(&mut self) {
+        let text = self.input.text.clone();
+        static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let mut path = std::env::temp_dir();
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        path.push(format!(
+            "freehand-{}-{n}.md",
+            std::process::id()
+        ));
+        if std::fs::write(&path, &text).is_err() {
+            return;
+        }
+        let argv = crate::tui::editor_command(&path.to_string_lossy(), &text);
+        self.suspend_terminal();
+        let status = std::process::Command::new(&argv[0]).args(&argv[1..]).status();
+        self.resume_terminal();
+        self.full_redraw = true;
+        match status {
+            Err(_) => {
+                let shown = shlex_quote(&argv[0]);
+                self.flash(
+                    &format!("Could not start the editor {shown}: set $VISUAL or $EDITOR"),
+                    4.0,
+                );
+            }
+            Ok(s) if s.success() => {
+                if let Ok(new) = std::fs::read_to_string(&path) {
+                    let new = new.strip_suffix('\n').unwrap_or(&new).to_string();
+                    self.history_idx = None;
+                    self.history_stash.clear();
+                    let len = new.chars().count();
+                    self.input.set_document(&new, len);
+                    if !self.busy {
+                        self.refresh_menu();
+                    }
+                }
+            }
+            Ok(_) => {}
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
     fn shell_line(&mut self, text: &str) {
         let share = !text.starts_with("!!");
         let command = if share {
@@ -2452,6 +2539,15 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         }
         return;
     }
+    // Ctrl-X Ctrl-E opens the editor (upstream's key sequence): an unmatched
+    // second key is then processed normally.
+    if ui.ctrl_x {
+        ui.ctrl_x = false;
+        if ctrl && key.code == KeyCode::Char('e') && !ui.menu_visible() {
+            ui.edit_in_editor();
+            return;
+        }
+    }
     // The completion menu owns its keys while it is visible and the model is
     // not working (upstream InputArea bindings, filter `menu & typing`).
     if ui.menu_visible() {
@@ -2556,6 +2652,8 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
             let _ = ui.find.start(true);
         }
         KeyCode::Char('r') if ctrl && !ui.menu_visible() => ui.open_history_search(),
+        KeyCode::Char('g') if ctrl && !ui.menu_visible() => ui.edit_in_editor(),
+        KeyCode::Char('x') if ctrl && !ui.menu_visible() => ui.ctrl_x = true,
         KeyCode::Char('l') if ctrl => ui.full_redraw = true,
         KeyCode::Char('p') if alt => {
             if ui.busy {
@@ -2664,6 +2762,7 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         files: RefCell::new(inputs::FileIndex::new(&workdir)),
         picker: None,
         pending_rename: None,
+        ctrl_x: false,
         resume_everywhere: false,
         models_pending: false,
         pending_model_key: None,
