@@ -1129,6 +1129,7 @@ fn run_interactive(
         }
     };
     let mut agent = Agent::new(&dir);
+    agent.log_to_stderr = false;
     agent.load_config();
     if resumed {
         let _ = unbound_overrides(overrides);

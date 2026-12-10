@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
@@ -198,11 +199,7 @@ pub fn login(api_key: Option<String>, auth: Option<String>, api_base: Option<Str
         urlencoding(&challenge),
     );
     println!("Open this URL to sign in:\n{url}");
-    println!("After signing in, paste the full callback URL or authorization code:");
-    let mut input = String::new();
-    std::io::stdin().read_line(&mut input)?;
-    let code = parse_callback(input.trim()).or_else(|| if input.contains('?') { None } else { Some(input.trim().to_string()) })
-        .ok_or_else(|| anyhow::anyhow!("could not find the authorization code in the callback"))?;
+    let code = start_callback_server()?;
     let client = reqwest::blocking::Client::new();
     let data: Value = client
         .post(format!("{issuer}/oauth/token"))
@@ -250,6 +247,73 @@ fn provider_for_model(model: &str) -> &'static str {
         provider::ANTHROPIC
     } else {
         provider::RESPONSES
+    }
+}
+
+/// Start a tiny localhost callback listener for the OAuth redirect.
+///
+/// Listens on `127.0.0.1:1455`, waits for one request whose query string
+/// contains `code=...`, serves a small "signed in" page, and returns the
+/// code. Falls back to paste-back (reading a code/callback URL from stdin)
+/// when the port cannot be bound, so `freehand login` never blocks offline.
+fn start_callback_server() -> anyhow::Result<String> {
+    let listener = match std::net::TcpListener::bind("127.0.0.1:1455") {
+        Ok(l) => l,
+        Err(_) => {
+            eprintln!("Could not open localhost callback server (port 1455 in use?).");
+            eprintln!("Paste the full callback URL or authorization code after signing in:");
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            return parse_callback(input.trim())
+                .or_else(|| if input.contains('?') { None } else { Some(input.trim().to_string()) })
+                .ok_or_else(|| anyhow::anyhow!("could not find the authorization code in the callback"));
+        }
+    };
+    listener.set_nonblocking(true)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+    let mut buf = [0u8; 4096];
+    let code = loop {
+        if std::time::Instant::now() > deadline {
+            break None;
+        }
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let code = parse_callback(req.split_whitespace().nth(1).unwrap_or(""));
+                let page = match &code {
+                    Some(_) => {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+                        <html><body><h2>Freehand sign-in complete</h2>\
+                        <p>You may close this page and return to the terminal.</p>\
+                        </body></html>"
+                    }
+                    None => {
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n\
+                        <html><body><h2>Freehand sign-in failed</h2>\
+                        <p>No authorization code received.</p></body></html>"
+                    }
+                };
+                let _ = stream.write_all(page.as_bytes());
+                let _ = stream.flush();
+                break code;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    match code {
+        Some(c) => Ok(c),
+        None => {
+            eprintln!("Timed out waiting for the callback on localhost:1455.");
+            eprintln!("Paste the full callback URL or authorization code instead:");
+            let mut input = String::new();
+            std::io::stdin().read_line(&mut input)?;
+            parse_callback(input.trim()).or_else(|| if input.contains('?') { None } else { Some(input.trim().to_string()) })
+                .ok_or_else(|| anyhow::anyhow!("could not find the authorization code in the callback"))
+        }
     }
 }
 

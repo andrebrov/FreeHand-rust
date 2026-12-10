@@ -571,9 +571,8 @@ pub fn send(
 ) -> Result<Value> {
     let base = cfg.api_base.trim_end_matches('/').to_string();
     // Upstream `Responses.send`/`steerable`: when the call would go over the WebSocket mode, the Rust
-    // build has no WebSocket transport yet, so it logs the deviation and falls back to HTTP.
+    // build has no WebSocket transport yet, so it falls back to HTTP (deviation documented in PARITY.md).
     if kind == ProviderKind::Responses && steerable(cfg, steerable_agent, ws_off) {
-        eprintln!("[harness] WebSocket steering transport not implemented in this build; falling back to HTTP for model {:?}", cfg.model);
     }
     let (url, auth_header) = match kind {
         ProviderKind::Responses => (format!("{base}/responses"), "Authorization"),
