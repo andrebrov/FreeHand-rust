@@ -1,3 +1,4 @@
+use crate::compaction;
 use anyhow::{bail, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -252,7 +253,7 @@ pub fn validate_advanced(values: &BTreeMap<String, Value>) -> Result<()> {
         }
         match key.as_str() {
             "compaction" => {
-                // TODO: compaction validation
+                compaction::validate(value).map_err(|e| WorkbenchError::new(e, 400, "workbench"))?;
             }
             "api_base" => {
                 endpoint(value)?;
