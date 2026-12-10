@@ -4142,13 +4142,17 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         agent: Some(agent),
         console,
         input: InputBuffer::new(),
-        renderer: Arc::new(Mutex::new(Renderer::new(
-            tw.max(20) as usize,
-            th.max(4) as usize,
-            false,
-            "titles",
-            &workdir,
-        ))),
+        renderer: Arc::new(Mutex::new({
+            let mut r = Renderer::new(
+                tw.max(20) as usize,
+                th.max(4) as usize,
+                false,
+                "titles",
+                &workdir,
+            );
+            r.live_lines = true;
+            r
+        })),
         tx,
         rx,
         busy: false,

@@ -260,6 +260,65 @@ fn serve_texts(texts: &[&str]) -> (String, std::thread::JoinHandle<()>) {
     (url, handle)
 }
 
+/// Like `serve_texts` but answers with a streamed (SSE) Responses reply: two text deltas, the
+/// completed item, then `response.completed` carrying the full response.
+fn serve_sse_texts(texts: &[&str]) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let texts: Vec<String> = texts.iter().map(|t| t.to_string()).collect();
+    let handle = std::thread::spawn(move || {
+        for text in &texts {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut header_end = None;
+            while header_end.is_none() {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                }
+            }
+            let header_end = header_end.unwrap_or(buf.len());
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let full = say_response(text);
+            let (a, b) = text.split_at(text.len() / 2);
+            let events = format!(
+                "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: {}\n\n",
+                serde_json::json!({"type": "response.output_text.delta", "delta": a}),
+                serde_json::json!({"type": "response.output_text.delta", "delta": b}),
+                serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": full["output"][0]}),
+                serde_json::json!({"type": "response.completed", "response": full}),
+            );
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+            stream.write_all(events.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+    });
+    (url, handle)
+}
+
 fn session_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<_> = std::fs::read_dir(home.join("sessions"))
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
@@ -346,6 +405,24 @@ fn print_reads_stdin_and_expands_slash_commands() {
     assert_eq!(dirs.len(), 1);
     let task = std::fs::read_to_string(dirs[0].join("task.md")).unwrap();
     assert!(task.contains("write an AGENTS.md"), "{task}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn print_streams_sse_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (base, handle) = serve_sse_texts(&["done"]);
+    let api_base = format!("{base}/v1");
+    let out = run_in(
+        home.path(),
+        work.path(),
+        &["-p", "x", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"],
+        &[],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    assert_eq!(stdout(&out).trim(), "done");
     handle.join().unwrap();
 }
 

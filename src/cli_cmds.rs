@@ -1525,8 +1525,7 @@ fn tool_outputs_contain(items: &[Value], provider_name: &str) -> bool {
 
 /// `freehand check [service] [--provider P] [--api-base URL] [--api-key-env NAME] [--model M]
 /// [--effort E]`: model list, then a tiny agent run that streams, calls bash, carries reasoning and
-/// harness status messages across requests, and finishes. Upstream `cmd_check`; the streaming line
-/// reports model calls and observed events because this build's provider is buffered.
+/// harness status messages across requests, and finishes. Upstream `cmd_check`.
 pub fn cmd_check(
     service: Option<&str>,
     provider_arg: Option<&str>,
@@ -1728,6 +1727,11 @@ where
     if let Some(token) = chatgpt_token {
         agent.api_key_override = Some(token.to_string());
     }
+    let stream_counts: Arc<Mutex<HashMap<String, i64>>> = Arc::new(Mutex::new(HashMap::new()));
+    let stream_counts_listener = stream_counts.clone();
+    agent.stream_listener = Some(Arc::new(move |kind: &str, _data: &Value| {
+        *stream_counts_listener.lock().unwrap().entry(kind.to_string()).or_insert(0) += 1;
+    }));
     let rc = agent.run().unwrap_or(1);
     let meta = agent.meta.clone();
     let items = agent.items.clone();
@@ -1742,14 +1746,16 @@ where
         ),
         ok,
     );
-    let counts = counts.lock().unwrap();
-    let model_calls = counts.get("model_call").copied().unwrap_or(0);
-    let events: i64 = counts.values().sum();
+    let stream_counts = stream_counts.lock().unwrap();
+    let completed = stream_counts.get("response.completed").copied().unwrap_or(0);
+    let item_done = stream_counts.get("response.output_item.done").copied().unwrap_or(0);
+    let total_events: i64 = stream_counts.values().sum();
     report(
-        model_calls >= 1,
-        format!("streaming: {model_calls} model calls, {events} events (buffered transport)"),
+        completed >= 1 && item_done >= 1,
+        format!("streaming: {completed} completed responses, {total_events} events"),
         ok,
     );
+    drop(stream_counts);
     drop(counts);
     let bash_ok = saw_check_output.load(Ordering::SeqCst) || tool_outputs_contain(&items, prov_name);
     report(bash_ok, "function tool call (bash) accepted and executed".to_string(), ok);

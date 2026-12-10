@@ -725,6 +725,11 @@ fn rv_f64(data: &serde_json::Map<String, serde_json::Value>, key: &str) -> Optio
 /// Shows what the agent does, as plain lines (see module note above).
 pub struct Renderer {
     pub live: bool,
+    /// Flush each completed streamed line as it arrives (the interactive display), without the
+    /// rest of the `live` formatting differences.
+    pub live_lines: bool,
+    /// A blank streamed line ended the paragraph: the next live line takes the separator.
+    reply_break: bool,
     pub width: usize,
     pub height: usize,
     pub workdir: std::path::PathBuf,
@@ -762,6 +767,8 @@ impl Renderer {
     pub fn new(width: usize, height: usize, live: bool, thinking: &str, workdir: &Path) -> Self {
         Self {
             live,
+            live_lines: false,
+            reply_break: false,
             width,
             height,
             workdir: workdir.to_path_buf(),
@@ -993,7 +1000,31 @@ impl Renderer {
         self.reply(&text, "");
     }
 
+    /// Live display: a completed streamed line goes out now (upstream writes deltas straight to
+    /// the log) instead of waiting for the paragraph to end; continuation lines of the reply
+    /// carry the gutter without the blank separator `reply` puts between paragraphs.
+    pub fn flush_md_live(&mut self) {
+        if self.md.is_empty() {
+            return;
+        }
+        let text = self.md.join("\n");
+        self.md.clear();
+        self.fence = false;
+        if self.in_reply {
+            if self.reply_break {
+                self.push(PIPE.to_string());
+            }
+            self.reply_break = false;
+            let rest = format!("{PIPE}  ");
+            self.gutter_lines(&text, &rest, &rest);
+            self.last_kind = Some("reply".to_string());
+        } else {
+            self.reply(&text, "");
+        }
+    }
+
     pub fn reply(&mut self, text: &str, mark_style: &str) {
+        self.reply_break = false;
         let rest = format!("{PIPE}  ");
         let mark = if self.in_reply {
             self.push(PIPE.to_string());
@@ -1047,8 +1078,14 @@ impl Renderer {
             self.md.push(line.to_string());
         } else if stripped.is_empty() {
             self.flush_md();
+            if self.in_reply {
+                self.reply_break = true;
+            }
         } else {
             self.md.push(line.to_string());
+            if self.live || self.live_lines {
+                self.flush_md_live();
+            }
         }
     }
 
@@ -1057,6 +1094,7 @@ impl Renderer {
         self.partial.clear();
         self.open = None;
         self.md.clear();
+        self.reply_break = false;
         self.fence = false;
         self.summary.clear();
         self.summary_shown = 0;
@@ -3886,6 +3924,29 @@ mod tests {
         // first reply line hangs off a branch; later blocks a pipe
         assert!(lines.iter().any(|l| l.starts_with(BRANCH)), "{lines:?}");
         assert_eq!(r.stream_chars, "Hello world\n\n\nsecond para\n".chars().count());
+    }
+
+    #[test]
+    fn test_renderer_live_flushes_completed_lines() {
+        let mut r = Renderer::new(80, 24, true, "titles", Path::new("/tmp"));
+        r.call("model_call", &serde_json::json!({}));
+        r.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "first line\n"}}));
+        // A completed line is out before the paragraph (or the response) ends.
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("first line")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.starts_with(BRANCH)), "{lines:?}");
+        r.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "second line\n"}}));
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l.contains("second line")), "{lines:?}");
+        // No blank separator line between live lines of one reply.
+        assert!(!lines.iter().any(|l| l == PIPE), "{lines:?}");
+        r.call("stream", &serde_json::json!({"event": "response.output_text.delta", "data": {"delta": "\nthird para\n"}}));
+        let lines = r.take_lines();
+        assert!(lines.iter().any(|l| l == PIPE), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("third para")), "{lines:?}");
+        r.call("stream", &serde_json::json!({"event": "response.completed", "data": {}}));
+        let rest = r.take_lines();
+        assert!(!rest.iter().any(|l| l.contains("first line") || l.contains("second line")), "{rest:?}");
     }
 
     #[test]

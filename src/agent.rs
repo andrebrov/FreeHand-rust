@@ -104,6 +104,9 @@ impl CancelState {
 /// Sees what the agent does, for a display: model calls, tools, retries, edits, logs (upstream `observer`).
 pub type Observer = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
+/// Sees every streamed provider event (upstream `stream_listener`).
+pub type StreamListener = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+
 /// The session lock: held for one `submit()`/`run()`, so two Freehand processes (terminal and browser)
 /// cannot run a turn of the same session at once. Upstream's `_session_lock`.
 pub struct SessionLock {
@@ -250,6 +253,12 @@ pub struct Agent {
     pub pre_bash_hook: Option<std::sync::Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>,
     pub post_bash_hook: Option<std::sync::Arc<dyn Fn(&str, i32, f64) + Send + Sync>>,
     pub observer: Option<Observer>,
+    /// Sees every streamed event (upstream `stream_listener`); the display usually rides `observer` instead.
+    pub stream_listener: Option<StreamListener>,
+    /// The reasoning summary part being streamed (upstream `_summary`).
+    pub summary: String,
+    /// Summaries finished during the current call, journaled once it succeeds (upstream `_pending_summaries`).
+    pub pending_summaries: Vec<String>,
     pub cancel_state: Arc<CancelState>,
     pub inbox: Arc<Mutex<Vec<(String, Vec<Value>)>>>,
     pub steerable: bool,
@@ -288,6 +297,9 @@ impl Agent {
             pre_bash_hook: None,
             post_bash_hook: None,
             observer: None,
+            stream_listener: None,
+            summary: String::new(),
+            pending_summaries: Vec::new(),
             cancel_state: CancelState::new(),
             inbox: Arc::new(Mutex::new(vec![])),
             steerable: false,
@@ -301,6 +313,24 @@ impl Agent {
         if let Some(observer) = &self.observer {
             observer(kind, data);
         }
+    }
+
+    /// One streamed provider event (upstream `_on_stream`): cancellation is checked first (it raises
+    /// out of the stream read), reasoning summaries are gathered for the journal, then the event goes
+    /// to the stream listener and the observer as a `stream` event.
+    pub fn on_stream(&mut self, kind: &str, data: &Value) -> Result<()> {
+        self.check_cancel().map_err(anyhow::Error::from)?;
+        if kind == "response.reasoning_summary_text.delta" {
+            self.summary.push_str(data.get("delta").and_then(Value::as_str).unwrap_or(""));
+        } else if kind == "response.reasoning_summary_part.done" && !self.summary.is_empty() {
+            self.pending_summaries.push(self.summary.chars().take(20_000).collect());
+            self.summary.clear();
+        }
+        if let Some(listener) = &self.stream_listener {
+            listener(kind, data);
+        }
+        self.observe("stream", json!({"event": kind, "data": data}));
+        Ok(())
     }
 
     // ---- control from another thread (interactive UI) ------------------------------------------------------------ #
@@ -702,12 +732,21 @@ impl Agent {
         let mut waited = 0.0f64;
         loop {
             self.check_cancel()?;
-            match provider::send(self.provider, &self.cfg, &self.meta.session_id, key.as_deref(), plan, &body) {
+            self.summary.clear();
+            self.pending_summaries.clear();
+            let (provider_kind, cfg, session_id) = (self.provider, self.cfg.clone(), self.meta.session_id.clone());
+            let sent = provider::send(provider_kind, &cfg, &session_id, key.as_deref(), plan, &body, |event, data| {
+                self.on_stream(event, data)
+            });
+            match sent {
                 Ok(response) => {
                     let latency = started.elapsed().as_secs_f64();
                     let mut response = response;
                     response["_latency_s"] = json!(latency);
                     self.meta.auth = Some(if key.is_some() { "api_key" } else { "none" }.into());
+                    for text in std::mem::take(&mut self.pending_summaries) {
+                        self.journal("reasoning", json!({"text": text}));
+                    }
                     return Ok(response);
                 }
                 Err(e) => {
@@ -1052,4 +1091,46 @@ pub fn default_session_root() -> PathBuf {
 #[allow(dead_code)]
 fn _session_title(root: &Path) -> String {
     session::title(root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_stream_gathers_summaries_and_observes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(&dir.path().join("session"));
+        let heard: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let heard2 = heard.clone();
+        agent.stream_listener = Some(Arc::new(move |kind: &str, _data: &Value| {
+            heard2.lock().unwrap().push(kind.to_string());
+        }));
+        let observed: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed2 = observed.clone();
+        agent.observer = Some(Arc::new(move |kind: &str, data: Value| {
+            if kind == "stream" {
+                observed2.lock().unwrap().push(data.get("event").and_then(Value::as_str).unwrap_or("").to_string());
+            }
+        }));
+        agent.on_stream("response.reasoning_summary_part.added", &json!({})).unwrap();
+        agent.on_stream("response.reasoning_summary_text.delta", &json!({"delta": "**Title** body"})).unwrap();
+        agent.on_stream("response.output_text.delta", &json!({"delta": "hi"})).unwrap();
+        agent.on_stream("response.reasoning_summary_part.done", &json!({})).unwrap();
+        assert_eq!(agent.summary, "");
+        assert_eq!(agent.pending_summaries, vec!["**Title** body".to_string()]);
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.output_text.delta",
+                "response.reasoning_summary_part.done",
+            ]
+        );
+        assert_eq!(observed.lock().unwrap().len(), 4);
+        agent.cancel();
+        let err = agent.on_stream("response.output_text.delta", &json!({"delta": "x"})).unwrap_err();
+        assert!(err.downcast_ref::<Cancelled>().is_some(), "{err}");
+    }
 }

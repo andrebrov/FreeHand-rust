@@ -6,6 +6,7 @@ use reqwest::blocking::{Client, Response};
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 pub const RESPONSES: &str = "openai-responses";
@@ -423,13 +424,12 @@ fn chat_messages(items: &[Value]) -> Vec<Value> {
                         "arguments": item.get("arguments").cloned().unwrap_or(json!("{}")),
                     }
                 });
-                let append_to_last = messages.last_mut()
-                    .filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-                    .and_then(|m| m.get_mut("tool_calls").and_then(Value::as_array_mut));
-                if let Some(calls) = append_to_last {
-                    calls.push(call);
-                } else {
-                    messages.push(json!({"role": "assistant", "content": "", "tool_calls": [call]}));
+                match messages.last_mut().filter(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) {
+                    Some(last) => {
+                        let calls = last.as_object_mut().unwrap().entry("tool_calls").or_insert_with(|| json!([])).as_array_mut().unwrap();
+                        calls.push(call);
+                    }
+                    None => messages.push(json!({"role": "assistant", "content": "", "tool_calls": [call]})),
                 }
             }
             Some("function_call_output") => messages.push(json!({
@@ -440,8 +440,13 @@ fn chat_messages(items: &[Value]) -> Vec<Value> {
             _ => match item.get("role").and_then(Value::as_str) {
                 Some("assistant") => {
                     let text = message_text(item);
-                    if !text.is_empty() {
-                        messages.push(json!({"role": "assistant", "content": text}));
+                    let rc = item.get("reasoning_content").and_then(Value::as_str);
+                    let rd = item.get("reasoning_details").filter(|v| !v.is_null());
+                    if !text.is_empty() || rc.is_some() || rd.is_some() {
+                        let mut msg = json!({"role": "assistant", "content": text});
+                        if let Some(rc) = rc { msg["reasoning_content"] = json!(rc); }
+                        if let Some(rd) = rd { msg["reasoning_details"] = rd.clone(); }
+                        messages.push(msg);
                     }
                 }
                 Some("developer") | Some("system") => {
@@ -523,7 +528,15 @@ fn anthropic_tool(spec: Value) -> Value {
     json!({"name": spec["name"], "description": spec["description"], "input_schema": spec["parameters"]})
 }
 
-pub fn send(kind: ProviderKind, cfg: &Config, session_id: &str, api_key: Option<&str>, _plan: bool, body: &Value) -> Result<Value> {
+pub fn send(
+    kind: ProviderKind,
+    cfg: &Config,
+    session_id: &str,
+    api_key: Option<&str>,
+    _plan: bool,
+    body: &Value,
+    mut on_event: impl FnMut(&str, &Value) -> Result<()>,
+) -> Result<Value> {
     let base = cfg.api_base.trim_end_matches('/').to_string();
     let (url, auth_header) = match kind {
         ProviderKind::Responses => (format!("{base}/responses"), "Authorization"),
@@ -556,12 +569,30 @@ pub fn send(kind: ProviderKind, cfg: &Config, session_id: &str, api_key: Option<
     let response = client.post(url).headers(headers).json(body).send()?;
     let status = response.status().as_u16();
     let retry_after = retry_after(&response);
-    let text = response.text()?;
     if status >= 400 {
+        let text = response.text()?;
         return Err(ProviderError::Http { status, body: text, retry_after }.into());
     }
+    // Upstream `_post`: read a stream when one was asked for (the ChatGPT route sends no
+    // Content-Type), else JSON.
+    let ctype = response
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let want_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    if ctype.contains("event-stream") || (want_stream && !ctype.contains("json")) {
+        let reader = BufReader::new(response);
+        let lines = reader.split(b'\n').filter_map(|r| r.ok()).map(|b| {
+            let text = String::from_utf8_lossy(&b).into_owned();
+            text.trim_end_matches('\r').to_string()
+        });
+        return parse_stream_events(kind, sse_lines(lines), &mut on_event);
+    }
+    let text = response.text()?;
     if text.trim_start().starts_with("data:") || text.contains("\ndata:") {
-        return parse_stream(kind, &text);
+        return parse_stream(kind, &text, &mut on_event);
     }
     let data: Value = serde_json::from_str(&text)
         .map_err(|e| ProviderError::Interrupted(format!("the API response was not JSON ({e}): {}", &text[..text.len().min(500)])))?;
@@ -606,8 +637,22 @@ fn normalize_json(kind: ProviderKind, data: Value) -> Result<Value> {
     }
 }
 
-fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
-    let events = sse_events(text);
+fn parse_stream(
+    kind: ProviderKind,
+    text: &str,
+    on_event: &mut dyn FnMut(&str, &Value) -> Result<()>,
+) -> Result<Value> {
+    parse_stream_events(kind, sse_events(text).into_iter(), on_event)
+}
+
+fn parse_stream_events<I>(
+    kind: ProviderKind,
+    events: I,
+    on_event: &mut dyn FnMut(&str, &Value) -> Result<()>,
+) -> Result<Value>
+where
+    I: Iterator<Item = (String, String)>,
+{
     match kind {
         ProviderKind::Responses => {
             let mut items: BTreeMap<usize, Value> = BTreeMap::new();
@@ -620,6 +665,7 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                     Err(_) => continue,
                 };
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or(event.as_str());
+                on_event(kind, &value)?;
                 match kind {
                     "response.output_item.done" => {
                         if let Some(item) = value.get("item") {
@@ -651,36 +697,115 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
             Err(ProviderError::Interrupted("the stream ended before response.completed".into()).into())
         }
         ProviderKind::Chat => {
-            let mut role = String::from("assistant");
+            // Mirrors upstream Chat `read_stream`: events go out in the Responses names the
+            // display understands (`response.output_text.delta` and friends).
             let mut content = String::new();
+            let mut reasoning = String::new();
+            let mut reasoning_details: Vec<Value> = Vec::new();
             let mut calls: BTreeMap<usize, Value> = BTreeMap::new();
             let mut model = Value::Null;
             let mut usage = json!({});
             let mut finish_reason = Value::Null;
+            let mut done = false;
+            let mut started_reasoning = false;
             for (_, data) in events {
                 if data.trim() == "[DONE]" {
+                    done = true;
                     break;
                 }
-                let value: Value = match serde_json::from_str(&data) { Ok(v) => v, Err(_) => continue };
-                if let Some(m) = value.get("model") { model = m.clone(); }
-                if let Some(u) = value.get("usage").filter(|u| !u.is_null()) { usage = u.clone(); }
-                let Some(choice) = value.get("choices").and_then(Value::as_array).and_then(|a| a.first()) else { continue };
-                if let Some(fr) = choice.get("finish_reason").filter(|v| !v.is_null()) { finish_reason = fr.clone(); }
-                let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
-                if let Some(r) = delta.get("role").and_then(Value::as_str) { role = r.to_string(); }
-                if let Some(c) = delta.get("content").and_then(Value::as_str) { content.push_str(c); }
-                if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                        let entry = calls.entry(idx).or_insert_with(|| json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
-                        if let Some(id) = tc.get("id").and_then(Value::as_str) { entry["id"] = json!(id); }
-                        if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) { entry["function"]["name"] = json!(name); }
-                        if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) { entry["function"]["arguments"] = json!(format!("{}{}", entry["function"]["arguments"].as_str().unwrap_or(""), args)); }
+                let chunk: Value = match serde_json::from_str(&data) { Ok(v) => v, Err(_) => continue };
+                if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+                    let err = if err.is_object() { err.clone() } else { json!({"message": err.to_string()}) };
+                    let code = err.get("code").and_then(Value::as_str).or_else(|| err.get("type").and_then(Value::as_str)).unwrap_or("error").to_string();
+                    return Err(ProviderError::Stream { code, body: json!({"error": err}).to_string() }.into());
+                }
+                if let Some(m) = chunk.get("model").filter(|m| !m.is_null()) { model = m.clone(); }
+                if let Some(u) = chunk.get("usage").filter(|u| !u.is_null()) { usage = u.clone(); }
+                let choices = chunk.get("choices").and_then(Value::as_array).cloned().unwrap_or_default();
+                for choice in &choices {
+                    let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
+                    if let Some(details) = delta.get("reasoning_details") {
+                        merge_stream_list(&mut reasoning_details, details);
                     }
+                    let piece = delta.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty())
+                        .or_else(|| delta.get("reasoning").and_then(Value::as_str));
+                    if let Some(piece) = piece {
+                        if !started_reasoning {
+                            started_reasoning = true;
+                            on_event("response.reasoning_summary_part.added", &json!({}))?;
+                        }
+                        reasoning.push_str(piece);
+                        on_event("response.reasoning_summary_text.delta", &json!({"delta": piece}))?;
+                    }
+                    if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        content.push_str(text);
+                        on_event("response.output_text.delta", &json!({"delta": text}))?;
+                    }
+                    if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in tcs {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let slot = calls.entry(idx).or_insert_with(|| json!({"id": "", "type": "function", "function": {"name": "", "arguments": ""}}));
+                            if let Some(id) = tc.get("id").and_then(Value::as_str) { slot["id"] = json!(id); }
+                            if let Some(name) = tc.pointer("/function/name").and_then(Value::as_str) {
+                                let old = slot["function"]["name"].as_str().unwrap_or("").to_string();
+                                slot["function"]["name"] = json!(format!("{old}{name}"));
+                            }
+                            if let Some(args) = tc.pointer("/function/arguments").and_then(Value::as_str) {
+                                let old = slot["function"]["arguments"].as_str().unwrap_or("").to_string();
+                                slot["function"]["arguments"] = json!(format!("{old}{args}"));
+                            }
+                            // Keep vendor tool-call fields (e.g. Gemini's thought signature).
+                            if let (Some(slot_obj), Some(tc_obj)) = (slot.as_object_mut(), tc.as_object()) {
+                                for (k, v) in tc_obj {
+                                    if !matches!(k.as_str(), "index" | "id" | "type" | "function") && !v.is_null() {
+                                        if v.is_object() {
+                                            let mut merged = slot_obj.get(k).and_then(Value::as_object).cloned().unwrap_or_default();
+                                            for (mk, mv) in v.as_object().unwrap() { merged.insert(mk.clone(), mv.clone()); }
+                                            slot_obj.insert(k.clone(), Value::Object(merged));
+                                        } else {
+                                            slot_obj.insert(k.clone(), v.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(fr) = choice.get("finish_reason").filter(|v| !v.is_null()) { finish_reason = fr.clone(); }
                 }
             }
-            let mut assistant = json!({"role": role, "content": content});
-            if !calls.is_empty() { assistant["tool_calls"] = Value::Array(calls.into_values().collect()); }
+            if !done && finish_reason.is_null() {
+                return Err(ProviderError::Interrupted("the stream ended before its final chunk".into()).into());
+            }
+            if started_reasoning {
+                on_event("response.reasoning_summary_part.done", &json!({}))?;
+            }
+            on_event("response.output_item.done", &json!({}))?;
+            on_event("response.completed", &json!({}))?;
+            let content_value = if content.is_empty() && !calls.is_empty() {
+                json!("")
+            } else if content.is_empty() {
+                Value::Null
+            } else {
+                json!(content)
+            };
+            let mut assistant = json!({"role": "assistant", "content": content_value});
+            if !calls.is_empty() {
+                let mut tool_calls: Vec<Value> = Vec::new();
+                for (n, call) in calls.into_values().enumerate() {
+                    let mut call = call;
+                    if call.get("id").and_then(Value::as_str).unwrap_or("").is_empty() {
+                        call["id"] = json!(format!("call_{n}"));
+                    }
+                    tool_calls.push(call);
+                }
+                assistant["tool_calls"] = Value::Array(tool_calls);
+            }
+            if !reasoning.is_empty() {
+                assistant["reasoning_content"] = json!(reasoning);
+            }
+            if !reasoning_details.is_empty() {
+                assistant["reasoning_details"] = Value::Array(reasoning_details);
+            }
             normalize_json(kind, json!({"choices": [{"message": assistant, "finish_reason": finish_reason}], "usage": usage, "model": model}))
         }
         ProviderKind::Anthropic => {
@@ -688,6 +813,7 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
             let mut message = json!({"role": "assistant", "content": []});
             let mut usage = json!({});
             let mut stop_reason: Option<String> = None;
+            let mut kinds: BTreeMap<usize, String> = BTreeMap::new();
             for (event, data) in events {
                 let value: Value = match serde_json::from_str(&data) { Ok(v) => v, Err(_) => continue };
                 match event.as_str() {
@@ -700,6 +826,11 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                     "content_block_start" => {
                         let idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                         if let Some(block) = value.get("content_block") {
+                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+                            kinds.insert(idx, btype.clone());
+                            if btype == "thinking" {
+                                on_event("response.reasoning_summary_part.added", &json!({}))?;
+                            }
                             let arr = message["content"].as_array_mut().unwrap();
                             while arr.len() <= idx { arr.push(json!({"type": "text", "text": ""})); }
                             arr[idx] = block.clone();
@@ -712,6 +843,7 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                             match delta.get("type").and_then(Value::as_str) {
                                 Some("text_delta") => {
                                     let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
+                                    on_event("response.output_text.delta", &json!({"delta": text}))?;
                                     let old = block.get("text").and_then(Value::as_str).unwrap_or("").to_string();
                                     block["text"] = json!(format!("{old}{text}"));
                                 }
@@ -722,6 +854,7 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                                 }
                                 Some("thinking_delta") => {
                                     let text = delta.get("thinking").and_then(Value::as_str).unwrap_or("");
+                                    on_event("response.reasoning_summary_text.delta", &json!({"delta": text}))?;
                                     let old = block.get("thinking").and_then(Value::as_str).unwrap_or("").to_string();
                                     block["thinking"] = json!(format!("{old}{text}"));
                                 }
@@ -733,6 +866,12 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                         }
                     }
                     "content_block_stop" => {
+                        let stop_idx = value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if kinds.get(&stop_idx).map(|k| k.as_str()) == Some("thinking") {
+                            on_event("response.reasoning_summary_part.done", &json!({}))?;
+                        } else {
+                            on_event("response.output_item.done", &json!({}))?;
+                        }
                         if let Some(block) = message["content"].as_array_mut().and_then(|a| a.get_mut(value.get("index").and_then(Value::as_u64).unwrap_or(0) as usize)) {
                             if let Some(partial) = block.get("partial_json").and_then(Value::as_str) {
                                 if let Ok(input) = serde_json::from_str::<Value>(partial) {
@@ -750,12 +889,81 @@ fn parse_stream(kind: ProviderKind, text: &str) -> Result<Value> {
                             }
                         }
                     }
+                    "message_stop" => {
+                        on_event("response.completed", &json!({}))?;
+                    }
                     _ => {}
                 }
             }
             message["stop_reason"] = json!(stop_reason);
             message["usage"] = usage;
             normalize_json(ProviderKind::Anthropic, message)
+        }
+    }
+}
+
+/// (event, data) pairs from a line iterator, as upstream `iter_sse` yields them as the
+/// lines arrive; a trailing event with no blank line after it is yielded at the end.
+fn sse_lines<I>(lines: I) -> impl Iterator<Item = (String, String)>
+where
+    I: Iterator<Item = String>,
+{
+    let mut lines = lines;
+    let mut event = String::new();
+    let mut data: Vec<String> = Vec::new();
+    std::iter::from_fn(move || loop {
+        match lines.next() {
+            Some(line) => {
+                if line.is_empty() {
+                    if !data.is_empty() {
+                        let out = (std::mem::take(&mut event), data.join("\n"));
+                        data.clear();
+                        return Some(out);
+                    }
+                } else if let Some(rest) = line.strip_prefix("event:") {
+                    event = rest.trim_start().to_string();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+                }
+            }
+            None => {
+                if !data.is_empty() {
+                    let out = (std::mem::take(&mut event), data.join("\n"));
+                    data.clear();
+                    return Some(out);
+                }
+                return None;
+            }
+        }
+    })
+}
+
+/// Accumulate streamed indexed dicts (such as OpenRouter `reasoning_details`); upstream
+/// `_merge_stream_list`.
+fn merge_stream_list(acc: &mut Vec<Value>, incoming: &Value) {
+    let Some(items) = incoming.as_array() else { return };
+    for item in items {
+        let Some(item_obj) = item.as_object() else { continue };
+        let idx = item_obj.get("index").and_then(Value::as_i64);
+        let cur = idx
+            .filter(|&i| i >= 0 && (i as usize) < acc.len())
+            .and_then(|i| acc.get_mut(i as usize))
+            .filter(|cur| cur.get("type") == item_obj.get("type"));
+        match cur {
+            Some(cur) => {
+                let Some(cur_obj) = cur.as_object_mut() else { continue };
+                for (k, v) in item_obj {
+                    if matches!(k.as_str(), "text" | "summary" | "data" | "signature") {
+                        if let Some(s) = v.as_str() {
+                            let old = cur_obj.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+                            cur_obj.insert(k.clone(), json!(format!("{old}{s}")));
+                        }
+                    } else if !v.is_null() {
+                        cur_obj.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            None => acc.push(item.clone()),
         }
     }
 }
@@ -782,6 +990,18 @@ fn sse_events(text: &str) -> Vec<(String, String)> {
         out.push((event, data.join("\n")));
     }
     out
+}
+
+/// The unified transcript message item for a Chat reply, reasoning carried for the next request.
+fn chat_message_item(text: &str, reasoning_content: Option<&str>, reasoning_details: Option<&[Value]>) -> Value {
+    let mut item = json!({"type": "message", "role": "assistant", "content": if text.is_empty() { json!([]) } else { json!([{"type": "output_text", "text": text}]) }});
+    if let Some(rc) = reasoning_content {
+        item["reasoning_content"] = json!(rc);
+    }
+    if let Some(rd) = reasoning_details {
+        item["reasoning_details"] = Value::Array(rd.to_vec());
+    }
+    item
 }
 
 pub fn digest(kind: ProviderKind, response: &Value, keep_reasoning: bool) -> (Vec<Value>, Vec<Call>, String) {
@@ -853,14 +1073,63 @@ pub fn digest(kind: ProviderKind, response: &Value, keep_reasoning: bool) -> (Ve
             (kept, calls, text)
         }
         ProviderKind::Chat => {
-            let message = response.pointer("/choices/0/message").cloned().unwrap_or(json!({"role":"assistant","content":""}));
-            let text = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
-            let calls = message.get("tool_calls").and_then(Value::as_array).into_iter().flatten().map(|tc| Call {
-                call_id: tc.get("id").and_then(Value::as_str).map(String::from),
-                name: tc.pointer("/function/name").and_then(Value::as_str).map(String::from),
-                arguments: tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}").to_string(),
-            }).collect();
-            (vec![message], calls, text)
+            // The normalized response carries Responses-shaped output items; a raw completion
+            // (choices[0].message) is read the same way. Either way the transcript keeps unified
+            // items, with reasoning carried on the message item for the next request.
+            let mut text = String::new();
+            let mut reasoning_content: Option<String> = None;
+            let mut reasoning_details: Option<Vec<Value>> = None;
+            let mut calls: Vec<Call> = Vec::new();
+            let mut kept: Vec<Value> = Vec::new();
+            if let Some(message) = response.pointer("/choices/0/message") {
+                text = message.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+                reasoning_content = message.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                reasoning_details = message.get("reasoning_details").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+                if let Some(tcs) = message.get("tool_calls").and_then(Value::as_array) {
+                    for tc in tcs {
+                        calls.push(Call {
+                            call_id: tc.get("id").and_then(Value::as_str).map(String::from),
+                            name: tc.pointer("/function/name").and_then(Value::as_str).map(String::from),
+                            arguments: tc.pointer("/function/arguments").and_then(Value::as_str).unwrap_or("{}").to_string(),
+                        });
+                        kept.push(json!({"type": "function_call", "call_id": tc.get("id").cloned().unwrap_or(Value::Null), "name": tc.pointer("/function/name").cloned().unwrap_or(Value::Null), "arguments": tc.pointer("/function/arguments").cloned().unwrap_or(json!("{}"))}));
+                    }
+                }
+                if !text.is_empty() || reasoning_content.is_some() || reasoning_details.is_some() || calls.is_empty() {
+                    let mut items = vec![chat_message_item(&text, reasoning_content.as_deref(), reasoning_details.as_deref())];
+                    items.extend(kept);
+                    kept = items;
+                }
+            } else {
+                for item in response.get("output").and_then(Value::as_array).into_iter().flatten() {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("message") => {
+                            text.push_str(&message_text(item));
+                            if reasoning_content.is_none() {
+                                reasoning_content = item.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+                            }
+                            if reasoning_details.is_none() {
+                                reasoning_details = item.get("reasoning_details").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+                            }
+                        }
+                        Some("function_call") => {
+                            calls.push(Call {
+                                call_id: item.get("call_id").and_then(Value::as_str).map(String::from),
+                                name: item.get("name").and_then(Value::as_str).map(String::from),
+                                arguments: item.get("arguments").and_then(Value::as_str).unwrap_or("{}").to_string(),
+                            });
+                            kept.push(item.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !text.is_empty() || reasoning_content.is_some() || reasoning_details.is_some() {
+                    let mut items = vec![chat_message_item(&text, reasoning_content.as_deref(), reasoning_details.as_deref())];
+                    items.extend(kept);
+                    kept = items;
+                }
+            }
+            (kept, calls, text)
         }
     }
 }
@@ -877,10 +1146,19 @@ fn chat_normalized(data: Value) -> Value {
     let message = choice.get("message").cloned().unwrap_or(json!({}));
     let tool_calls = message.get("tool_calls").cloned().unwrap_or(json!([]));
     let mut outputs = vec![];
-    if let Some(content) = message.get("content") {
-        if !content.is_null() && !content.as_str().map(str::is_empty).unwrap_or(false) {
-            outputs.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": content}]}));
+    let content_val = message.get("content").cloned().unwrap_or(Value::Null);
+    let has_content = !content_val.is_null() && !content_val.as_str().map(str::is_empty).unwrap_or(false);
+    let reasoning_content = message.get("reasoning_content").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+    let reasoning_details = message.get("reasoning_details").and_then(Value::as_array).filter(|a| !a.is_empty()).cloned();
+    if has_content || reasoning_content.is_some() || reasoning_details.is_some() {
+        let mut item = json!({"type": "message", "role": "assistant", "content": if has_content { json!([{"type": "output_text", "text": content_val}]) } else { json!([]) }});
+        if let Some(rc) = &reasoning_content {
+            item["reasoning_content"] = json!(rc);
         }
+        if let Some(rd) = &reasoning_details {
+            item["reasoning_details"] = Value::Array(rd.clone());
+        }
+        outputs.push(item);
     }
     for tc in tool_calls.as_array().into_iter().flatten() {
         outputs.push(json!({
@@ -941,4 +1219,120 @@ fn _unused_context(err: anyhow::Error) -> anyhow::Error {
 #[allow(dead_code)]
 fn _unused_util(_: &dyn std::any::Any) {
     let _ = util::now();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    fn recorder() -> (Arc<Mutex<Vec<(String, Value)>>>, impl FnMut(&str, &Value) -> Result<()>) {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        (
+            seen,
+            move |kind: &str, data: &Value| {
+                seen2.lock().unwrap().push((kind.to_string(), data.clone()));
+                Ok(())
+            },
+        )
+    }
+
+    fn kinds(seen: &Arc<Mutex<Vec<(String, Value)>>>) -> Vec<String> {
+        seen.lock().unwrap().iter().map(|(k, _)| k.clone()).collect()
+    }
+
+    #[test]
+    fn responses_stream_events_reach_listener_before_assembly() {
+        let text = "\
+event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\nevent: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world\"}]}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\",\"model\":\"fake\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2}}}\n\n";
+        let (seen, mut rec) = recorder();
+        let response = parse_stream(ProviderKind::Responses, text, &mut rec).unwrap();
+        assert_eq!(
+            kinds(&seen),
+            ["response.output_text.delta", "response.output_text.delta", "response.output_item.done", "response.completed"]
+        );
+        let (_, _, reply) = digest(ProviderKind::Responses, &response, true);
+        assert_eq!(reply, "Hello world");
+    }
+
+    #[test]
+    fn chat_stream_synthesizes_response_events_and_reasoning() {
+        let text = "\
+data: {\"model\":\"fake\",\"choices\":[{\"delta\":{\"reasoning_content\":\"Considering \",\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"Considering \"}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"reasoning_content\":\"this.\",\"reasoning_details\":[{\"index\":0,\"type\":\"reasoning.text\",\"text\":\"this.\"}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"Answer\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"ba\",\"arguments\":\"{\\\"comm\"}}]},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"sh\",\"arguments\":\"and\\\":\\\"echo hi\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n";
+        let (seen, mut rec) = recorder();
+        let response = parse_stream(ProviderKind::Chat, text, &mut rec).unwrap();
+        assert_eq!(
+            kinds(&seen),
+            [
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_text.delta",
+                "response.output_text.delta",
+                "response.reasoning_summary_part.done",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        let (kept, calls, reply) = digest(ProviderKind::Chat, &response, true);
+        assert_eq!(reply, "Answer");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id.as_deref(), Some("call_1"));
+        assert_eq!(calls[0].name.as_deref(), Some("bash"));
+        assert!(calls[0].arguments.contains("echo hi"), "{}", calls[0].arguments);
+        assert_eq!(kept[0]["reasoning_content"], json!("Considering this."));
+        assert_eq!(kept[0]["reasoning_details"][0]["text"], json!("Considering this."));
+        // The kept items go back out with the reasoning and the call on one assistant message.
+        let messages = chat_messages(&kept);
+        let assistant = messages.iter().find(|m| m.get("role").and_then(Value::as_str) == Some("assistant")).unwrap();
+        assert_eq!(assistant["reasoning_content"], json!("Considering this."));
+        assert_eq!(assistant["tool_calls"][0]["id"], json!("call_1"));
+    }
+
+    #[test]
+    fn anthropic_stream_relays_thinking_and_text_events() {
+        let text = "\
+event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"Hmm\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":1}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+        let (seen, mut rec) = recorder();
+        let response = parse_stream(ProviderKind::Anthropic, text, &mut rec).unwrap();
+        assert_eq!(
+            kinds(&seen),
+            [
+                "response.reasoning_summary_part.added",
+                "response.reasoning_summary_text.delta",
+                "response.reasoning_summary_part.done",
+                "response.output_text.delta",
+                "response.output_item.done",
+                "response.completed",
+            ]
+        );
+        let (_, _, reply) = digest(ProviderKind::Anthropic, &response, true);
+        assert_eq!(reply, "Hi");
+    }
+
+    #[test]
+    fn listener_error_aborts_the_stream() {
+        let text = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+        let mut fail = |_: &str, _: &Value| -> Result<()> { Err(anyhow::anyhow!("stop")) };
+        let err = parse_stream(ProviderKind::Responses, text, &mut fail).unwrap_err();
+        assert!(err.to_string().contains("stop"), "{err}");
+    }
+
+    #[test]
+    fn digest_chat_reads_normalized_output() {
+        let response = json!({
+            "output": [
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Done"}], "reasoning_content": "thought"},
+                {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{\"command\":\"echo hi\"}"},
+            ],
+            "status": "completed",
+        });
+        let (kept, calls, reply) = digest(ProviderKind::Chat, &response, true);
+        assert_eq!(reply, "Done");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].call_id.as_deref(), Some("c1"));
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0]["reasoning_content"], json!("thought"));
+        assert_eq!(kept[1]["type"], json!("function_call"));
+    }
 }
