@@ -217,6 +217,23 @@ fn steer_while_busy_queues_and_unqueue_takes_it_back() {
 }
 
 #[test]
+fn configure_compaction_validates_before_storing() {
+    let tmp = tempdir().unwrap();
+    std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+    let (h, work) = session(tmp.path(), None);
+    let ctl = Controller::new(&h, &work).unwrap();
+    let err = ctl.configure("compaction", json!({"enabled": "yes"})).unwrap_err();
+    assert!(
+        err.message.contains("compaction.enabled must be true or false"),
+        "unexpected message: {}",
+        err.message
+    );
+    ctl.configure("compaction", json!({"enabled": true, "threshold_tokens": 10})).unwrap();
+    let cfg: Value = serde_json::from_str(&fs::read_to_string(h.join("config.json")).unwrap()).unwrap();
+    assert_eq!(cfg["compaction"], json!({"enabled": true, "threshold_tokens": 10}));
+}
+
+#[test]
 fn shell_runs_and_reports() {
     let tmp = tempdir().unwrap();
     std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));

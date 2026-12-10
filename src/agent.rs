@@ -448,6 +448,11 @@ impl Agent {
         let path = self.h.join("config.json");
         match Config::load(&path) {
             Ok(cfg) => {
+                let compaction = cfg.extra.get("compaction").cloned().unwrap_or(Value::Null);
+                if let Err(msg) = crate::compaction::validate(&compaction) {
+                    self.notes.push(format!("[harness] config.json is not valid JSON ({msg}); the previous settings stay in effect."));
+                    return;
+                }
                 self.max_turns_override = cfg.max_turns;
                 self.cfg = cfg;
                 // Upstream fills the model's context window at session start (`model_changes`).
@@ -713,6 +718,231 @@ impl Agent {
         self.observe("log", json!({"message": msg}));
     }
 
+    /// The tool list the next request would carry (upstream `agent.tools`): the `tools` of the body
+    /// `call_model` builds, for token estimates and request fingerprints.
+    fn tools_value(&self) -> Value {
+        provider::request_body(self.provider, &self.cfg, &self.prompt, &[], &self.meta.session_id, false)
+            .get("tools")
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    /// Where the items stood at the last accounted call (upstream `usage_checkpoint`): if they are
+    /// unchanged since, the accounted token count is exact and only the tail needs estimating.
+    pub fn usage_checkpoint(&self) -> Value {
+        json!({
+            "count": self.items.len(),
+            "prefix": crate::compaction::fingerprint(&Value::Array(self.items.clone())),
+            "request": crate::compaction::fingerprint(&json!([
+                self.cfg.model.clone(), self.provider.name(), self.prompt.clone(), self.tools_value()
+            ])),
+        })
+    }
+
+    /// Tokens the next request would carry (upstream `context_tokens`): the accounted baseline plus
+    /// the estimated tail when the prefix still matches it, else a full estimate.
+    pub fn context_tokens(&self) -> i64 {
+        let baseline = self.meta.extra.get("compaction_usage");
+        let count = baseline.and_then(|b| b.get("count")).and_then(Value::as_i64).unwrap_or(0);
+        let tokens = baseline.and_then(|b| b.get("tokens")).and_then(Value::as_i64).unwrap_or(0);
+        let request_now = || {
+            crate::compaction::fingerprint(&json!([
+                self.cfg.model.clone(), self.provider.name(), self.prompt.clone(), self.tools_value()
+            ]))
+        };
+        if tokens > 0
+            && (count as usize) <= self.items.len()
+            && baseline.and_then(|b| b.get("prefix")).and_then(Value::as_str)
+                == Some(crate::compaction::fingerprint(&Value::Array(self.items[..count as usize].to_vec())).as_str())
+            && baseline.and_then(|b| b.get("request")).and_then(Value::as_str) == Some(request_now().as_str())
+        {
+            return tokens + crate::compaction::estimate(&Value::Array(self.items[count as usize..].to_vec()));
+        }
+        crate::compaction::estimate(&Value::String(self.prompt.clone()))
+            + crate::compaction::estimate(&self.tools_value())
+            + crate::compaction::estimate(&Value::Array(self.items.clone()))
+    }
+
+    fn compaction_event(&self, kind: &str, fields: Value) {
+        self.journal(kind, fields.clone());
+        self.observe(kind, fields);
+    }
+
+    /// Roll the older history into a summary the model writes, keeping recent messages native
+    /// (upstream `compact_context`): threshold-triggered before a call, or forced after an
+    /// overflow error. The summary calls go through `call_model` with the inputs swapped, so
+    /// cancellation, accounting and streaming behave as for a normal call; the person's original
+    /// history stays in place unless the summary is usable and strictly smaller.
+    pub fn compact_context(&mut self, force: bool) -> bool {
+        let opts = crate::compaction::settings(&self.cfg);
+        if !opts.enabled {
+            return false;
+        }
+        let before = self.context_tokens();
+        let limit = crate::compaction::threshold(&self.cfg, &opts);
+        if !force && (limit.is_none() || before <= limit.unwrap()) {
+            return false;
+        }
+        let Some(prepared) = crate::compaction::prepare(&self.items, opts.keep_recent_tokens) else {
+            return false;
+        };
+        if self.check_cancel().is_err() {
+            return false; // upstream raises Cancelled out of the turn; the loop's next check ends it
+        }
+        let original = self.items.clone();
+        let original_cfg = self.cfg.clone();
+        let original_prompt = self.prompt.clone();
+        let last_context = self.meta.last_context_tokens;
+        let saved_context_est = self.context_est;
+        let original_sha = self.transcript_sha.clone();
+        let reason = if force { "overflow" } else { "threshold" };
+        self.observe("compaction_start", json!({"tokens_before": before, "reason": reason}));
+        // The summary generation (upstream's try block). Err(text) is what the compaction_failed
+        // event carries; Err("") is cancellation, reported without an event.
+        let generated: Result<String, String> = (|| {
+            let mut parts: Vec<String> = Vec::new();
+            let mut tasks: Vec<(Vec<Value>, String, bool)> =
+                vec![(prepared.history.clone(), prepared.previous.clone(), false)];
+            if !prepared.prefix.is_empty() {
+                tasks.push((prepared.prefix.clone(), String::new(), true));
+            }
+            for (messages, previous, split) in &tasks {
+                if messages.is_empty() && previous.is_empty() {
+                    continue;
+                }
+                let content = crate::compaction::prompt(messages, self.provider, previous, *split);
+                let summary_items = vec![provider::user(self.provider, &content)];
+                let mut cap: i64 = original_cfg.max_output_tokens.filter(|t| *t > 0).map(|t| t as i64).unwrap_or(16384);
+                if let Some(window) = original_cfg.context_window {
+                    if window > 0 {
+                        cap = cap.min(
+                            window as i64
+                                - crate::compaction::estimate(&Value::Array(summary_items.clone()))
+                                - crate::compaction::estimate(&Value::String(crate::compaction::SYSTEM.to_string()))
+                                - 1024,
+                        );
+                    }
+                }
+                if cap < 256 {
+                    return Err("not enough context space to generate a summary".into());
+                }
+                let mut summary_cfg = original_cfg.clone();
+                summary_cfg.max_output_tokens = Some(cap as u64);
+                summary_cfg.parallel_tool_calls = true;
+                summary_cfg.request_extra = match original_cfg.request_extra.clone() {
+                    Some(Value::Object(extra)) => {
+                        let mut extra = extra;
+                        for key in ["tools", "tool_choice", "parallel_tool_calls", "messages", "input", "system", "instructions", "max_tokens", "max_completion_tokens", "max_output_tokens", "response_format", "text"] {
+                            extra.remove(key);
+                        }
+                        if extra.is_empty() { None } else { Some(Value::Object(extra)) }
+                    }
+                    _ => None,
+                };
+                // Deviation: upstream sends no tools and mid_turn_steering off; this build's
+                // request_body always carries tool specs (the SYSTEM prompt forbids calls and
+                // digest rejects any that come back).
+                self.items = summary_items;
+                self.cfg = summary_cfg;
+                self.prompt = crate::compaction::SYSTEM.to_string();
+                let sent = self.call_model();
+                self.items = original.clone();
+                self.cfg = original_cfg.clone();
+                self.prompt = original_prompt.clone();
+                let resp = match sent {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        if e.downcast_ref::<Cancelled>().is_some() {
+                            return Err(String::new());
+                        }
+                        return Err(if e.downcast_ref::<ProviderError>().is_some() {
+                            self.failure_text(&e)
+                        } else {
+                            e.to_string()
+                        });
+                    }
+                };
+                let latency = resp.get("_latency_s").and_then(Value::as_f64).unwrap_or(0.0);
+                self.account(&resp, latency);
+                self.meta.last_context_tokens = last_context;
+                self.context_est = saved_context_est;
+                let (_, calls, reply) = provider::digest(self.provider, &resp, false);
+                let refusals_in_output = resp.get("output").and_then(Value::as_array).map(|items| {
+                    items.iter().any(|item| {
+                        item.get("content")
+                            .and_then(Value::as_array)
+                            .map(|parts| parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("refusal")))
+                            .unwrap_or(false)
+                    })
+                }).unwrap_or(false);
+                if resp.get("status").and_then(Value::as_str) != Some("completed")
+                    || !calls.is_empty()
+                    || reply.trim().is_empty()
+                    || resp.get("refusal").map(|v| !v.is_null()).unwrap_or(false)
+                    || resp.get("stop_reason").and_then(Value::as_str) == Some("refusal")
+                    || refusals_in_output
+                {
+                    return Err("the summary was empty, incomplete, refused, or contained tool calls".into());
+                }
+                parts.push(format!("{}{}", if *split { "## Current Task (Early Messages)\n" } else { "" }, reply.trim()));
+            }
+            Ok(parts.join("\n\n"))
+        })();
+        self.meta.last_context_tokens = last_context;
+        self.context_est = saved_context_est;
+        self.save_meta();
+        let summary = match generated {
+            Ok(summary) => summary,
+            Err(error) => {
+                if !error.is_empty() {
+                    self.compaction_event("compaction_failed", json!({"error": error}));
+                }
+                return false;
+            }
+        };
+        if self.check_cancel().is_err() {
+            return false;
+        }
+        let mut replacement = vec![provider::user(
+            self.provider,
+            &format!("{}{summary}{}", crate::compaction::PREFIX, crate::compaction::SUFFIX),
+        )];
+        replacement.extend(prepared.kept.iter().cloned());
+        if summary.is_empty()
+            || crate::compaction::estimate(&Value::Array(replacement.clone()))
+                >= crate::compaction::estimate(&Value::Array(original.clone()))
+        {
+            self.compaction_event("compaction_failed", json!({"error": "the summary would not reduce the context"}));
+            return false;
+        }
+        // A concurrent transcript edit must win over the summary of the old version.
+        self.load_transcript_if_edited("after summarizing");
+        if self.transcript_sha != original_sha {
+            self.compaction_event("compaction_failed", json!({"error": "the transcript changed while summarizing; kept the edit"}));
+            return false;
+        }
+        let archive = self
+            .out_dir
+            .join(format!("compaction-{:04}-{}.json", self.meta.turn, &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let _ = util::write_json(&archive, &json!({"items": original}));
+        // Deviation: upstream records the edit in the call trace; this agent writes no call traces yet.
+        self.items = replacement.clone();
+        self.meta.extra.remove("compaction_usage");
+        self.context_est = Some(self.context_tokens().max(0) as u64);
+        self.edited_pending = true;
+        self.save_transcript(true);
+        self.save_meta();
+        self.compaction_event("compaction", json!({
+            "tokens_before": before,
+            "estimated_tokens_after": self.context_est.unwrap_or(0),
+            "old_items": original.len(),
+            "new_items": replacement.len(),
+            "archive": archive.display().to_string(),
+            "reason": reason,
+        }));
+        true
+    }
+
     pub fn account(&mut self, response: &Value, latency_s: f64) {
         let usage = Usage::from_response(response);
         let configured: Option<&Pricing> = self.cfg.pricing_per_token.as_ref();
@@ -913,6 +1143,7 @@ impl Agent {
         // Keep session-wide turn numbers while giving each run its own loop budget.
         let start_turn = self.meta.turn;
         let mut empty_replies = 0u32;
+        let mut overflow_compacted = false;
         loop {
             if self.meta.turn - start_turn >= self.max_turns_override.unwrap_or(u64::MAX) {
                 return ("stopped_max_turns".into(), format!("max_turns={} reached", self.max_turns_override.unwrap_or(0)));
@@ -933,12 +1164,48 @@ impl Agent {
                 self.observe("delivered", json!({"text": text, "images": images}));
             }
             self.meta.turn += 1;
+            if !overflow_compacted {
+                self.compact_context(false);
+            }
+            if let Some(limit) = self.cfg.max_cost_usd {
+                if self.meta.cost_usd >= limit {
+                    return ("stopped_max_cost".into(), format!("max_cost_usd={limit} reached"));
+                }
+            }
             self.observe("model_call", json!({"turn": self.meta.turn, "items": self.items.len()}));
+            let checkpoint = if crate::compaction::settings(&self.cfg).enabled {
+                Some(self.usage_checkpoint())
+            } else {
+                None
+            };
             let response = match self.call_model() {
                 Ok(resp) => resp,
                 Err(e) => {
                     if e.downcast_ref::<Cancelled>().is_some() {
                         return ("cancelled".into(), String::new());
+                    }
+                    if crate::compaction::settings(&self.cfg).enabled {
+                        let (ov_status, ov_code, ov_body): (Option<i32>, Option<String>, String) = match e.downcast_ref::<ProviderError>() {
+                            Some(ProviderError::Http { status, body, .. }) => {
+                                (Some(*status as i32), crate::auth::error_code(body), body.clone())
+                            }
+                            Some(ProviderError::Stream { code, body }) => (
+                                Some(if code == USAGE_LIMIT_CODE { 429 } else { 200 }),
+                                crate::auth::error_code(body).or_else(|| if code.is_empty() { None } else { Some(code.clone()) }),
+                                body.clone(),
+                            ),
+                            _ => (None, None, String::new()),
+                        };
+                        if crate::compaction::overflow(ov_status, ov_code.as_deref(), &ov_body) {
+                            if !overflow_compacted && self.compact_context(true) {
+                                overflow_compacted = true;
+                                continue;
+                            }
+                            let window = self.cfg.context_window.map(|w| format!(" of {}", commas(w))).unwrap_or_default();
+                            return ("context_full".into(), format!(
+                                "the context no longer fits the model's window{window} tokens (last request: {} tokens before this turn)",
+                                commas(self.meta.last_context_tokens)));
+                        }
                     }
                     let summary = self.failure_text(&e);
                     let usage_code = match e.downcast_ref::<ProviderError>() {
@@ -968,6 +1235,13 @@ impl Agent {
                 }
             };
             self.account(&response, response.get("_latency_s").and_then(Value::as_f64).unwrap_or(0.0));
+            overflow_compacted = false;
+            if let Some(mut checkpoint) = checkpoint {
+                if let Some(obj) = checkpoint.as_object_mut() {
+                    obj.insert("tokens".to_string(), json!(self.meta.last_context_tokens));
+                }
+                self.meta.extra.insert("compaction_usage".to_string(), checkpoint);
+            }
             self.edited_pending = false;
             self.last_response_was_edited = false;
             if let Some(refused) = self.handle_refusal(&response) {
@@ -1212,6 +1486,19 @@ impl Agent {
             self.provider.name()
         ))
     }
+}
+
+/// Thousands separators (upstream `f"{n:,}"`): `1234567` -> `1,234,567`.
+fn commas(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// `urlparse(api_base).hostname` (upstream `failure_text`): the bare host, no port, or "the service".
@@ -1611,5 +1898,34 @@ mod tests {
             agent.failure_text(&http_error(403, "nope")),
             "the service refused the request (HTTP 403): nope."
         );
+    }
+
+    #[test]
+    fn commas_groups_thousands() {
+        assert_eq!(commas(0), "0");
+        assert_eq!(commas(42), "42");
+        assert_eq!(commas(999), "999");
+        assert_eq!(commas(1000), "1,000");
+        assert_eq!(commas(1234567), "1,234,567");
+        assert_eq!(commas(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn load_config_rejects_invalid_compaction_and_keeps_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = dir.path().join("session");
+        let mut agent = Agent::new(&h);
+        std::fs::write(h.join("config.json"), r#"{"compaction":{"enabled":"yes"}}"#).unwrap();
+        agent.load_config();
+        assert!(
+            agent.notes.iter().any(|n| n.contains("config.json is not valid JSON (compaction.enabled must be true or false); the previous settings stay in effect.")),
+            "notes: {:?}",
+            agent.notes
+        );
+        assert!(agent.cfg.extra.get("compaction").is_none(), "previous settings stay in effect");
+        std::fs::write(h.join("config.json"), r#"{"compaction":{"enabled":true,"threshold_tokens":10}}"#).unwrap();
+        agent.load_config();
+        assert!(crate::compaction::settings(&agent.cfg).enabled);
+        assert_eq!(crate::compaction::settings(&agent.cfg).threshold_tokens, Some(10));
     }
 }

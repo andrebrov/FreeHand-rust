@@ -138,7 +138,7 @@ and `src/ui.rs` (renderer state machine). `src/agent.rs` is the agent loop;
 HTTP workbench; `src/acp_mcp.rs`, `src/control.rs`, `src/daemon.rs` cover
 ACP/MCP daemon plumbing.
 
-Tests: `cargo test` (346 unit tests plus binary integration suites). TUI
+Tests: `cargo test` (360 unit tests plus binary integration suites). TUI
 behavior changes are verified with PTY probes that drive the real binary in a
 pseudo-terminal against seeded sessions.
 

@@ -415,6 +415,91 @@ fn serve_status(status: u16, body: String) -> (String, std::thread::JoinHandle<(
     (url, handle)
 }
 
+/// A scripted server: answers each request in turn with the given (status, body) and records
+/// every request body, for multi-call flows (compaction summary + main call) across processes.
+/// Past the end of the script it keeps answering 500 (never closes), so an unexpected extra
+/// call fails fast inside the client's bounded retries instead of hanging on a refused port;
+/// the thread is leaked on purpose (test processes exit anyway).
+fn serve_scripted(script: Vec<(u16, String)>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let reqs = requests.clone();
+    std::thread::spawn(move || {
+        let exhausted = r#"{"error":{"message":"script exhausted"}}"#.to_string();
+        let mut idx = 0usize;
+        loop {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let mut buf = Vec::new();
+            let mut header_end = None;
+            while header_end.is_none() {
+                let mut chunk = [0u8; 4096];
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                }
+            }
+            let header_end = header_end.unwrap_or(buf.len());
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let len = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|v| v.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while buf.len() < header_end + len {
+                let mut chunk = [0u8; 4096];
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let end = (header_end + len).min(buf.len());
+            reqs.lock().unwrap().push(String::from_utf8_lossy(&buf[header_end..end]).into_owned());
+            let (status, body) = if idx < script.len() { &script[idx] } else { &(500, exhausted.clone()) };
+            idx += 1;
+            let reason = if *status == 200 { "OK" } else { "Error" };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(body.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (url, requests)
+}
+
+fn say_body(text: &str) -> String {
+    serde_json::to_string(&say_response(text)).unwrap()
+}
+
+/// Seed a resumed session's transcript with a small multi-turn history (a tool call pair in the
+/// middle) and set its `compaction` config, as a person resuming a long session would have.
+fn seed_compaction_session(sess: &std::path::Path, compaction: serde_json::Value) {
+    let items = serde_json::json!([
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "ORIGINAL TASK do phase one carefully"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "phase one working"}]},
+        {"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{\"command\": \"ls\"}"},
+        {"type": "function_call_output", "call_id": "c1", "output": "file.txt"},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done phase one"}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue phase two"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "phase two underway"}]},
+    ]);
+    std::fs::write(sess.join("transcript.json"), serde_json::json!({"items": items}).to_string()).unwrap();
+    let mut cfg: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sess.join("config.json")).unwrap()).unwrap();
+    cfg["compaction"] = compaction;
+    std::fs::write(sess.join("config.json"), cfg.to_string()).unwrap();
+}
+
 fn session_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<_> = std::fs::read_dir(home.join("sessions"))
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
@@ -632,6 +717,113 @@ fn print_usage_limit_stops_with_plan_wording() {
         "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: https://chatgpt.com/settings/usage"
     );
     handle.join().unwrap();
+}
+
+#[test]
+fn print_compaction_threshold_summarizes_then_keeps_tail_native() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let (base, requests) = serve_scripted(vec![
+        (200, say_body("seed reply")),
+        (200, say_body("checkpoint one")),
+        (200, say_body("split checkpoint")),
+        (200, say_body("main reply one")),
+    ]);
+    let api_base = format!("{base}/v1");
+    let tail = ["--json", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"];
+
+    let mut args = vec!["-p", "seed task"];
+    args.extend(tail.iter());
+    let out = run_in(home.path(), work.path(), &args, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    let dirs = session_dirs(home.path());
+    assert_eq!(dirs.len(), 1);
+    let sess = &dirs[0];
+    seed_compaction_session(sess, serde_json::json!({"enabled": true, "threshold_tokens": 10, "keep_recent_tokens": 10}));
+
+    let mut args = vec!["-c", "-p", "continue please"];
+    args.extend(tail.iter());
+    let out = run_in(home.path(), work.path(), &args, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("main reply one"), "{}", stdout(&out));
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 4, "seed + summary + split summary + main: {reqs:?}");
+    assert!(reqs[1].contains("ORIGINAL TASK"), "summary request carries the history: {}", reqs[1]);
+    assert!(reqs[2].contains("continue phase two"), "split summary carries the current turn head: {}", reqs[2]);
+    assert!(reqs[3].contains("checkpoint one"), "main request carries the summary: {}", reqs[3]);
+    assert!(reqs[3].contains("split checkpoint"), "main request carries the split summary: {}", reqs[3]);
+    assert!(reqs[3].contains("continue please"), "main request carries the new message: {}", reqs[3]);
+
+    let transcript = std::fs::read_to_string(sess.join("transcript.json")).unwrap();
+    assert!(transcript.contains("compacted into the following summary"), "{transcript}");
+    assert!(transcript.contains("checkpoint one"), "{transcript}");
+    assert!(transcript.contains("split checkpoint"), "{transcript}");
+    assert!(transcript.contains("continue please"), "{transcript}");
+    let journal = std::fs::read_to_string(sess.join("log").join("journal.jsonl")).unwrap();
+    assert!(journal.contains("\"kind\":\"compaction\""), "{journal}");
+    assert!(journal.contains("\"reason\":\"threshold\""), "{journal}");
+    let archives: Vec<_> = std::fs::read_dir(sess.join("log").join("outputs"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.file_name().unwrap().to_string_lossy().starts_with("compaction-"))
+        .collect();
+    assert_eq!(archives.len(), 1, "the pre-compaction history is archived: {archives:?}");
+    let archive = std::fs::read_to_string(&archives[0]).unwrap();
+    assert!(archive.contains("ORIGINAL TASK"), "{archive}");
+    // The accounted baseline for the next estimate is stored with the checkpoint (10 = the fake
+    // main call's input_tokens, restored after the summary call):
+    let meta: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(sess.join(".state").join("meta.json")).unwrap()).unwrap();
+    assert_eq!(meta["compaction_usage"]["tokens"], 10, "{meta}");
+    assert!(meta["compaction_usage"]["prefix"].as_str().is_some_and(|s| s.len() == 64), "{meta}");
+}
+
+#[test]
+fn print_compaction_overflow_summarizes_once_and_retries() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let too_long = r#"{"error":{"message":"prompt is too long","code":"context_length_exceeded"}}"#.to_string();
+    let (base, requests) = serve_scripted(vec![
+        (200, say_body("seed reply")),
+        (413, too_long),
+        (200, say_body("checkpoint overflow")),
+        (200, say_body("split overflow")),
+        (200, say_body("recovered reply")),
+    ]);
+    let api_base = format!("{base}/v1");
+    let tail = ["--json", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"];
+
+    let mut args = vec!["-p", "seed task"];
+    args.extend(tail.iter());
+    let out = run_in(home.path(), work.path(), &args, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    let dirs = session_dirs(home.path());
+    assert_eq!(dirs.len(), 1);
+    let sess = &dirs[0];
+    // A threshold the seeded history never reaches: only the overflow forces a summary.
+    seed_compaction_session(sess, serde_json::json!({"enabled": true, "threshold_tokens": 500000, "keep_recent_tokens": 10}));
+
+    let mut args = vec!["-c", "-p", "continue please"];
+    args.extend(tail.iter());
+    let out = run_in(home.path(), work.path(), &args, &[], None);
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    assert!(stdout(&out).contains("recovered reply"), "{}", stdout(&out));
+
+    let reqs = requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5, "seed + failed main + summary + split summary + retried main: {reqs:?}");
+    assert!(reqs[1].contains("continue please") && !reqs[1].contains("checkpoint overflow"), "first main attempt: {}", reqs[1]);
+    assert!(reqs[2].contains("ORIGINAL TASK"), "summary request: {}", reqs[2]);
+    assert!(reqs[3].contains("continue phase two"), "split summary request: {}", reqs[3]);
+    assert!(reqs[4].contains("checkpoint overflow"), "retried main carries the summary: {}", reqs[4]);
+    assert!(reqs[4].contains("split overflow"), "retried main carries the split summary: {}", reqs[4]);
+
+    let transcript = std::fs::read_to_string(sess.join("transcript.json")).unwrap();
+    assert!(transcript.contains("checkpoint overflow"), "{transcript}");
+    assert!(transcript.contains("split overflow"), "{transcript}");
+    let journal = std::fs::read_to_string(sess.join("log").join("journal.jsonl")).unwrap();
+    assert!(journal.contains("\"kind\":\"compaction\""), "{journal}");
+    assert!(journal.contains("\"reason\":\"overflow\""), "{journal}");
 }
 
 #[test]

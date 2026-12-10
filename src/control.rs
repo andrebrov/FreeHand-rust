@@ -2682,7 +2682,7 @@ impl Shared {
         })
     }
 
-    fn configure(&self, key: &str, value: Value) -> Result<(), ControlError> {
+    fn configure(&self, key: &str, mut value: Value) -> Result<(), ControlError> {
         if key == "reasoning_effort" {
             let pending_model = self
                 .state
@@ -2720,8 +2720,10 @@ impl Shared {
                 return Err(ControlError::new(format!("{key} must be true or false.")));
             }
         } else if key == "compaction" {
-            // Deviation: upstream validates through runtime.compaction, which has no Rust
-            // counterpart yet; any JSON value is accepted and stored.
+            match crate::compaction::validate(&value) {
+                Ok(validated) => value = validated,
+                Err(msg) => return Err(ControlError::new(msg)),
+            }
         } else if key != "model"
             && key != "reasoning_effort"
             || !value.as_str().map(|s| !s.is_empty()).unwrap_or(false)
