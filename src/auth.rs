@@ -195,7 +195,7 @@ pub fn login(api_key: Option<String>, auth: Option<String>, api_base: Option<Str
     let url = format!(
         "{issuer}/oauth/authorize?response_type=code&client_id={}&redirect_uri={}&scope={}&code_challenge={}&code_challenge_method=S256&state={state}&nonce={nonce}&originator=freehand",
         urlencoding(&client_id), urlencoding(redirect),
-        urlencoding("openid profile email offline_access resource.invoke chatgpt.tokens.use.direct"),
+        urlencoding("openid profile email offline_access"),
         urlencoding(&challenge),
     );
     println!("Open this URL to sign in:\n{url}");
