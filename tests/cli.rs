@@ -319,6 +319,52 @@ fn serve_sse_texts(texts: &[&str]) -> (String, std::thread::JoinHandle<()>) {
     (url, handle)
 }
 
+/// One request answered with the given SSE body, verbatim.
+fn serve_one_sse(body: String) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        while header_end.is_none() {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        let header_end = header_end.unwrap_or(buf.len());
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let len = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    (url, handle)
+}
+
 fn session_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<_> = std::fs::read_dir(home.join("sessions"))
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
@@ -423,6 +469,57 @@ fn print_streams_sse_reply() {
     );
     assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
     assert_eq!(stdout(&out).trim(), "done");
+    handle.join().unwrap();
+}
+
+#[test]
+fn print_refusal_stops_turn_and_keeps_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let item = serde_json::json!({
+        "type": "message", "id": "m1", "role": "assistant", "status": "completed",
+        "content": [{"type": "refusal", "refusal": "REFUSAL-TEXT-MARKER"}],
+    });
+    let full = serde_json::json!({
+        "id": "resp1", "status": "completed", "model": "fake",
+        "output": [item],
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    });
+    let events = format!(
+        "data: {}\n\ndata: {}\n\n",
+        serde_json::json!({"type": "response.output_item.done", "output_index": 0, "item": full["output"][0]}),
+        serde_json::json!({"type": "response.completed", "response": full}),
+    );
+    let (base, handle) = serve_one_sse(events);
+    let api_base = format!("{base}/v1");
+    let out = run_in(
+        home.path(),
+        work.path(),
+        &["-p", "do the thing", "--json", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"],
+        &[],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0), "{}{}", stdout(&out), stderr(&out));
+    let lines: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["status"], "stopped_refusal");
+    assert_eq!(
+        result["summary"],
+        "the model's safety classifier declined this turn; nothing from that response was kept or run"
+    );
+    let dirs = session_dirs(home.path());
+    assert_eq!(dirs.len(), 1);
+    let transcript = std::fs::read_to_string(dirs[0].join("transcript.json")).unwrap();
+    assert!(transcript.contains("do the thing"), "{transcript}");
+    assert!(!transcript.contains("REFUSAL-TEXT-MARKER"), "refused output kept: {transcript}");
+    let journal = std::fs::read_to_string(dirs[0].join("log").join("journal.jsonl")).unwrap();
+    assert!(journal.contains("\"kind\":\"refusal\""), "{journal}");
+    assert!(journal.contains("\"discarded_blocks\":1"), "{journal}");
     handle.join().unwrap();
 }
 

@@ -25,7 +25,8 @@ Known gaps, all tracked in `PARITY.md`:
   and flushed live in the TUI/`--json`), a running bash command shows its
   output tail live above the input, and the idle footer shows
   model·effort, the hint (or a flash), the context bar and cost, giving
-  pieces up in upstream's order as the row narrows;
+  pieces up in upstream's order as the row narrows, and a classifier
+  refusal ends the turn keeping nothing from that response;
 - Copilot session execution stays with the upstream Python adapter process
   (there is no Rust Copilot SDK); the pure-logic bridge is ported.
 
@@ -137,7 +138,7 @@ and `src/ui.rs` (renderer state machine). `src/agent.rs` is the agent loop;
 HTTP workbench; `src/acp_mcp.rs`, `src/control.rs`, `src/daemon.rs` cover
 ACP/MCP daemon plumbing.
 
-Tests: `cargo test` (336 unit tests plus binary integration suites). TUI
+Tests: `cargo test` (341 unit tests plus binary integration suites). TUI
 behavior changes are verified with PTY probes that drive the real binary in a
 pseudo-terminal against seeded sessions.
 

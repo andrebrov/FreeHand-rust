@@ -378,6 +378,13 @@ impl Ui {
                                     r.close_line();
                                 }
                                 self.notice(&summary);
+                            } else if status == "stopped_refusal" && !summary.is_empty() {
+                                // Upstream turn end: non-replied statuses close the turn with
+                                // `{status}: {summary}` in the error style.
+                                if let Ok(mut r) = self.renderer.lock() {
+                                    r.close_line();
+                                }
+                                self.notice(&format!("{status}: {summary}"));
                             }
                         }
                         Err(e) => self.notice(&e),

@@ -605,6 +605,49 @@ impl Agent {
         added
     }
 
+    /// A response a safety classifier stopped ends the turn: none of it is kept in the transcript
+    /// or run, and the request is not retried or sent to another model. Returns what the person
+    /// is told, or `None` when the response is not a refusal (upstream `handle_refusal`; the
+    /// call-trace note has no counterpart yet — this agent writes no call traces).
+    pub fn handle_refusal(&self, resp: &Value) -> Option<String> {
+        let mut details = resp.get("refusal").filter(|v| !v.is_null()).cloned();
+        if details.is_none() {
+            if let Some(output) = resp.get("output").and_then(Value::as_array) {
+                for item in output {
+                    if item.get("type").and_then(Value::as_str) == Some("message")
+                        && item
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .map(|parts| parts.iter().any(|p| p.get("type").and_then(Value::as_str) == Some("refusal")))
+                            .unwrap_or(false)
+                    {
+                        details = Some(json!({"type": "refusal"}));
+                        break;
+                    }
+                }
+            }
+        }
+        let details = details?;
+        let category = details
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|c| !c.is_empty())
+            .map(str::to_string);
+        let discarded = resp.get("output").and_then(Value::as_array).map(|o| o.len()).unwrap_or(0);
+        self.journal("refusal", json!({"details": details, "discarded_blocks": discarded}));
+        self.log(&format!(
+            "classifier refusal [{}] on {}: stopped",
+            category.as_deref().unwrap_or("unknown"),
+            self.cfg.model
+        ));
+        let mut told = "the model's safety classifier declined this turn".to_string();
+        if let Some(category) = &category {
+            told.push_str(&format!(" ({category})"));
+        }
+        told.push_str("; nothing from that response was kept or run");
+        Some(told)
+    }
+
     pub fn journal(&self, kind: &str, fields: Value) {
         let mut entry = serde_json::Map::new();
         entry.insert("ts".into(), json!((util::now() * 1000.0).round() / 1000.0));
@@ -904,6 +947,11 @@ impl Agent {
             self.account(&response, response.get("_latency_s").and_then(Value::as_f64).unwrap_or(0.0));
             self.edited_pending = false;
             self.last_response_was_edited = false;
+            if let Some(refused) = self.handle_refusal(&response) {
+                self.save_transcript(true);
+                self.save_meta();
+                return ("stopped_refusal".into(), refused);
+            }
             let (new_items, calls, reply) = provider::digest(self.provider, &response, self.cfg.keep_reasoning_items);
             if calls.is_empty() && reply.trim().is_empty() && response.get("status").and_then(Value::as_str) != Some("incomplete") {
                 empty_replies += 1;
@@ -1136,5 +1184,45 @@ mod tests {
         agent.cancel();
         let err = agent.on_stream("response.output_text.delta", &json!({"delta": "x"})).unwrap_err();
         assert!(err.downcast_ref::<Cancelled>().is_some(), "{err}");
+    }
+
+    #[test]
+    fn handle_refusal_top_level_details_with_category() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(&dir.path().join("session"));
+        agent.cfg.model = "fake".into();
+        let resp = json!({
+            "refusal": {"type": "refusal", "category": "bioweapons"},
+            "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "nope"}]}],
+        });
+        let told = agent.handle_refusal(&resp).unwrap();
+        assert_eq!(
+            told,
+            "the model's safety classifier declined this turn (bioweapons); nothing from that response was kept or run"
+        );
+        let journal = std::fs::read_to_string(agent.log_dir.join("journal.jsonl")).unwrap();
+        assert!(journal.contains("\"kind\":\"refusal\""), "{journal}");
+        assert!(journal.contains("\"discarded_blocks\":1"), "{journal}");
+        assert!(journal.contains("\"category\":\"bioweapons\""), "{journal}");
+    }
+
+    #[test]
+    fn handle_refusal_output_part_without_details_and_none_for_plain_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = Agent::new(&dir.path().join("session"));
+        agent.cfg.model = "fake".into();
+        let resp = json!({
+            "output": [{"type": "message", "content": [{"type": "refusal", "refusal": "nope"}]}],
+        });
+        assert_eq!(
+            agent.handle_refusal(&resp).unwrap(),
+            "the model's safety classifier declined this turn; nothing from that response was kept or run"
+        );
+        let plain = json!({
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "hi"}]}],
+        });
+        assert_eq!(agent.handle_refusal(&plain), None);
+        let null_refusal = json!({"refusal": Value::Null, "output": []});
+        assert_eq!(agent.handle_refusal(&null_refusal), None);
     }
 }

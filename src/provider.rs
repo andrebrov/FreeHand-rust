@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::export::py_truthy;
 use crate::tools;
 use crate::util;
 use anyhow::Result;
@@ -708,6 +709,7 @@ where
             let mut finish_reason = Value::Null;
             let mut done = false;
             let mut started_reasoning = false;
+            let mut refused = false;
             for (_, data) in events {
                 if data.trim() == "[DONE]" {
                     done = true;
@@ -724,6 +726,7 @@ where
                 let choices = chunk.get("choices").and_then(Value::as_array).cloned().unwrap_or_default();
                 for choice in &choices {
                     let delta = choice.get("delta").cloned().unwrap_or_else(|| json!({}));
+                    refused = refused || delta.get("refusal").map(py_truthy).unwrap_or(false);
                     if let Some(details) = delta.get("reasoning_details") {
                         merge_stream_list(&mut reasoning_details, details);
                     }
@@ -806,13 +809,20 @@ where
             if !reasoning_details.is_empty() {
                 assistant["reasoning_details"] = Value::Array(reasoning_details);
             }
-            normalize_json(kind, json!({"choices": [{"message": assistant, "finish_reason": finish_reason}], "usage": usage, "model": model}))
+            let mut normalized = normalize_json(kind, json!({"choices": [{"message": assistant, "finish_reason": finish_reason}], "usage": usage, "model": model}))?;
+            // Upstream `read_stream`: any refusal delta makes the assembled response a refusal
+            // (`content_filter` finishes already arrive that way via `chat_normalized`).
+            if refused {
+                normalized["refusal"] = json!({"type": "refusal"});
+            }
+            Ok(normalized)
         }
         ProviderKind::Anthropic => {
             // Assemble Messages SSE events into the final message object.
             let mut message = json!({"role": "assistant", "content": []});
             let mut usage = json!({});
             let mut stop_reason: Option<String> = None;
+            let mut stop_details: Value = Value::Null;
             let mut kinds: BTreeMap<usize, String> = BTreeMap::new();
             for (event, data) in events {
                 let value: Value = match serde_json::from_str(&data) { Ok(v) => v, Err(_) => continue };
@@ -883,6 +893,7 @@ where
                     }
                     "message_delta" => {
                         if let Some(sr) = value.pointer("/delta/stop_reason").and_then(Value::as_str) { stop_reason = Some(sr.to_string()); }
+                        if let Some(sd) = value.pointer("/delta/stop_details").filter(|v| !v.is_null()) { stop_details = sd.clone(); }
                         if let Some(u) = value.get("usage") {
                             for key in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] {
                                 if let Some(v) = u.get(key) { usage[key] = v.clone(); }
@@ -896,6 +907,9 @@ where
                 }
             }
             message["stop_reason"] = json!(stop_reason);
+            if !stop_details.is_null() {
+                message["stop_details"] = stop_details;
+            }
             message["usage"] = usage;
             normalize_json(ProviderKind::Anthropic, message)
         }
@@ -1169,8 +1183,12 @@ fn chat_normalized(data: Value) -> Value {
             "arguments": tc.pointer("/function/arguments").cloned().unwrap_or(json!("{}")),
         }));
     }
+    // Upstream `from_json`: a refusal message or a `content_filter` finish is a classifier refusal.
+    let refused = message.get("refusal").map(py_truthy).unwrap_or(false)
+        || choice.get("finish_reason").and_then(Value::as_str) == Some("content_filter");
     json!({
         "output": outputs,
+        "refusal": if refused { json!({"type": "refusal"}) } else { Value::Null },
         "usage": {
             "input_tokens": usage.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0),
             "input_tokens_details": {"cached_tokens": usage.pointer("/prompt_tokens_details/cached_tokens").and_then(Value::as_u64).unwrap_or(0)},
@@ -1188,11 +1206,21 @@ fn anthropic_normalized(data: Value) -> Value {
     let read = u.get("cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let written = u.get("cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0);
     let stop = data.get("stop_reason").and_then(Value::as_str).unwrap_or("");
+    // Upstream Anthropic `send`: `stop_details` rides along when present; a `refusal` stop is a
+    // classifier refusal carrying them (or the bare `{"type": "refusal"}` when there are none).
+    let mut incomplete_details = json!({"reason": stop});
+    if let Some(sd) = data.get("stop_details").filter(|v| py_truthy(v)) {
+        incomplete_details["stop_details"] = sd.clone();
+    }
     json!({
         "output": data.get("content").cloned().unwrap_or(json!([])),
         "model": data.get("model").cloned().unwrap_or(Value::Null),
         "stop_reason": stop,
         "status": if matches!(stop, "max_tokens" | "model_context_window_exceeded") { "incomplete" } else { "completed" },
+        "incomplete_details": if matches!(stop, "max_tokens" | "refusal" | "model_context_window_exceeded") { incomplete_details } else { Value::Null },
+        "refusal": if stop == "refusal" {
+            data.get("stop_details").filter(|v| py_truthy(v)).cloned().unwrap_or_else(|| json!({"type": "refusal"}))
+        } else { Value::Null },
         "usage": {
             "input_tokens": u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) + read + written,
             "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
@@ -1334,5 +1362,60 @@ event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"role\":\"
         assert_eq!(kept.len(), 2);
         assert_eq!(kept[0]["reasoning_content"], json!("thought"));
         assert_eq!(kept[1]["type"], json!("function_call"));
+    }
+
+    #[test]
+    fn chat_normalized_refusal_from_message_and_content_filter() {
+        let refused = chat_normalized(json!({
+            "choices": [{"message": {"role": "assistant", "content": null, "refusal": "I can't help with that."}, "finish_reason": "stop"}],
+            "usage": {}, "model": "fake",
+        }));
+        assert_eq!(refused["refusal"], json!({"type": "refusal"}));
+        let filtered = chat_normalized(json!({
+            "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "content_filter"}],
+            "usage": {}, "model": "fake",
+        }));
+        assert_eq!(filtered["refusal"], json!({"type": "refusal"}));
+        let plain = chat_normalized(json!({
+            "choices": [{"message": {"role": "assistant", "content": "hi"}, "finish_reason": "stop"}],
+            "usage": {}, "model": "fake",
+        }));
+        assert_eq!(plain["refusal"], Value::Null);
+    }
+
+    #[test]
+    fn chat_stream_refusal_delta_marks_the_response() {
+        let text = "\
+data: {\"model\":\"fake\",\"choices\":[{\"delta\":{\"refusal\":\"I can't \"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"delta\":{\"refusal\":\"help with that.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let (_, mut rec) = recorder();
+        let response = parse_stream(ProviderKind::Chat, text, &mut rec).unwrap();
+        assert_eq!(response["refusal"], json!({"type": "refusal"}));
+    }
+
+    #[test]
+    fn anthropic_normalized_refusal_carries_stop_details() {
+        let with_details = anthropic_normalized(json!({
+            "content": [{"type": "text", "text": "refused"}],
+            "model": "fake",
+            "stop_reason": "refusal",
+            "stop_details": {"type": "refusal", "category": "bioweapons"},
+            "usage": {"input_tokens": 3, "output_tokens": 1},
+        }));
+        assert_eq!(with_details["refusal"], json!({"type": "refusal", "category": "bioweapons"}));
+        assert_eq!(
+            with_details["incomplete_details"],
+            json!({"reason": "refusal", "stop_details": {"type": "refusal", "category": "bioweapons"}})
+        );
+        assert_eq!(with_details["status"], json!("completed"));
+        let bare = anthropic_normalized(json!({
+            "content": [], "model": "fake", "stop_reason": "refusal", "usage": {},
+        }));
+        assert_eq!(bare["refusal"], json!({"type": "refusal"}));
+        assert_eq!(bare["incomplete_details"], json!({"reason": "refusal"}));
+        let plain = anthropic_normalized(json!({
+            "content": [{"type": "text", "text": "hi"}], "model": "fake", "stop_reason": "end_turn", "usage": {},
+        }));
+        assert_eq!(plain["refusal"], Value::Null);
+        assert_eq!(plain["incomplete_details"], Value::Null);
     }
 }
