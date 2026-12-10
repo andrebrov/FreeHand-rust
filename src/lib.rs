@@ -5,6 +5,7 @@ pub mod acp_mcp;
 pub mod auth;
 pub mod brand;
 pub mod compaction;
+pub mod convert;
 pub mod cli_cmds;
 pub mod config;
 pub mod daemon;

@@ -1,6 +1,7 @@
 use crate::config::{self, Config};
 use crate::config::Pricing;
 use crate::pricing::{self, Usage};
+use crate::convert;
 use crate::provider::{self, ProviderError, ProviderKind};
 use crate::session;
 use crate::tools;
@@ -1477,14 +1478,52 @@ impl Agent {
         self.save_meta();
     }
 
-    /// Move the session to another API's transcript format. The cross-provider transcript conversion
-    /// (`providers.convert`) is not ported yet, so this fails the way upstream does for a pair it cannot
-    /// convert; the Controller turns that into the message the person sees.
-    pub fn switch_api(&mut self, _model: &str, provider: &str, _settings: &Value) -> std::result::Result<(), String> {
-        Err(format!(
-            "a session cannot move from {} to {provider}; start a new one with /new",
-            self.provider.name()
-        ))
+    /// Move the session to another API's transcript format. Converts `transcript.json` items from the
+    /// current API format to the requested provider's format. Earlier reasoning is left out (it only
+    /// verifies for the model that wrote it).
+    pub fn switch_api(&mut self, model: &str, provider: &str, _settings: &Value) -> std::result::Result<(), String> {
+        use crate::convert::FORMAT_NAMES;
+        self.load_transcript_if_edited("between turns");
+        let old = self.provider.name().to_string();
+        let items = convert::convert(&self.items, &old, provider);
+        if items.is_none() {
+            return Err(format!(
+                "a session cannot move from {} to {provider}; start a new one with /new",
+                old
+            ));
+        }
+        let before = self.items.len();
+        let _previous = self.cfg.model.clone();
+        self.items = items.unwrap();
+        self.cfg.set("model".into(), json!(model));
+        self.cfg.set("provider".into(), json!(provider));
+        let provider_kind = provider::ProviderKind::from_config(&self.cfg);
+        self.provider = provider_kind;
+        self.load_prompt();
+        self.edited_pending = false;
+        if before > 0 {
+            let provider_name = FORMAT_NAMES
+                .iter()
+                .find(|(name, n)| *name == provider || *n == provider)
+                .map(|(_, n)| *n)
+                .unwrap_or(provider);
+            self.notes
+                .push(format!("[harness] the person switched the model from {} to {}. {} was converted to the {} API format; earlier reasoning could not be carried over.",
+                              _previous, model, model, provider_name));
+            let _ = self.journal(
+                "api_switch",
+                serde_json::json!({
+                    "model": model,
+                    "before": old,
+                    "after": provider,
+                    "items_before": before,
+                    "items_after": self.items.len()
+                }),
+            );
+        }
+        self.save_transcript(true);
+        self.save_meta();
+        Ok(())
     }
 }
 
