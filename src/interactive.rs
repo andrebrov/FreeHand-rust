@@ -124,6 +124,7 @@ struct Ui {
     pending_model_key: Option<(String, String)>,
     model_cache: HashMap<(String, String), Vec<String>>,
     theme_setting: String,
+    bar_kind: String,
     hidden_steps: usize,
     replay_every: bool,
     flash: Option<(String, std::time::Instant)>,
@@ -3424,7 +3425,10 @@ impl Ui {
         parts.join(" · ")
     }
 
-    fn footer_text(&self) -> String {
+    fn footer_text(&self, width: usize) -> String {
+        if self.help {
+            return String::new();
+        }
         if self.find.mode.is_some() {
             let (which, count) = self.find.found;
             let got = if self.find.query.is_empty() {
@@ -3434,14 +3438,14 @@ impl Ui {
             } else {
                 format!("{which} of {count}")
             };
-            return format!("{got} · enter/n older · N newer · esc close");
+            return self.footer_line(width, &format!("{got} · enter/n older · N newer · esc close"), true);
         }
-        if self.help {
-            return String::new();
+        if self.models_pending {
+            return "Listing the models…".to_string();
         }
         if let Some((text, until)) = &self.flash {
             if std::time::Instant::now() < *until {
-                return text.clone();
+                return self.footer_line(width, text, true);
             }
         }
         if self.pending_rename.is_some() {
@@ -3450,27 +3454,117 @@ impl Ui {
         if self.picker.is_some() {
             return self.picker.as_ref().map(|p| p.state.title.clone()).unwrap_or_default();
         }
-        if self.models_pending {
-            return "Listing the models…".to_string();
-        }
         if self.vim && self.vi.mode != ViMode::Insert {
-            return "-- NORMAL -- · i or a to type".to_string();
+            return self.footer_line(width, "-- NORMAL -- · i or a to type", false);
         }
         if self.busy {
             if let Ok(r) = self.renderer.lock() {
                 return format!("● {}", r.doing(util::now()));
             }
         }
-        if self.pending.is_empty() {
-            format!("{} · {}", self.model, self.session_label)
+        // Idle hints (upstream `_hints`): a shell line being typed, else the shortcuts pointer.
+        // Deviation: while busy the footer shows `doing()` instead (upstream shows the model and
+        // "enter queues a message" here, with `doing()` up in the activity window).
+        let hint = if self.input.text.starts_with('!') {
+            "! shell · the model sees the output · !! keeps it private"
         } else {
-            format!(
-                "{} · {} · {} queued — sent when the turn ends",
-                self.model,
-                self.session_label,
-                self.pending.len()
-            )
+            "? for shortcuts"
+        };
+        self.footer_line(width, hint, false)
+    }
+
+    /// The idle footer (upstream `InputArea._footer`): model and hint on the left, the context
+    /// bar and cost on the right, things given up in upstream's order as the row narrows.
+    fn footer_line(&self, width: usize, hint: &str, protected: bool) -> String {
+        let (head, tail) = self
+            .agent
+            .as_ref()
+            .map(ui::footer_parts)
+            .unwrap_or_else(|| (format!("{} · high", self.model), String::new()));
+        let level = self.agent.as_ref().and_then(ui::context_share);
+        build_footer_line(width, &head, level, &self.bar_kind, &tail, hint, protected)
+    }
+}
+
+/// One idle footer row (upstream `InputArea._footer`, plain text): `  {model}` and the hint on
+/// the left; `context ` + bar + percentage, then cost, on the right. A row too short for all of
+/// it first shortens the bar (to BAR_MIN cells), then gives up the bar (a percentage stays), the
+/// cost, the hint, the rest of the right side. A protected hint (flash or search count) is never
+/// given up. The bar's cells carry styles upstream; here only their characters render.
+fn build_footer_line(
+    width: usize,
+    model: &str,
+    level: Option<f64>,
+    kind: &str,
+    tail: &str,
+    hint: &str,
+    protected: bool,
+) -> String {
+    const BAR_MIN: i64 = 8;
+    let pieces: Vec<&str> = tail.split(" · ").filter(|t| !t.is_empty()).collect();
+    let cost: Vec<&&str> = pieces.iter().filter(|t| t.contains('$')).collect();
+    let boxed: Vec<&&str> = pieces.iter().filter(|t| !t.contains('$')).collect();
+    let nominal = if level.is_some() { ui::bar_width(width, kind) } else { 0 };
+    let build = |n: usize, with_cost: bool, with_hint: bool, with_box: bool| -> (String, String) {
+        let label = if n > 0 {
+            "context ".to_string()
+        } else if let Some(level) = level {
+            format!("{}% context", (level * 100.0).round() as i64)
+        } else {
+            String::new()
+        };
+        let mut right = label;
+        if n > 0 {
+            let cells = ui::footer(level.unwrap_or(0.0), n, &json!({}), kind);
+            right.push_str(&cells.iter().map(|c| c.ch.as_str()).collect::<String>());
         }
+        let mut extra: Vec<&&str> = Vec::new();
+        if with_cost {
+            extra.extend(cost.iter());
+        }
+        if with_box {
+            extra.extend(boxed.iter());
+        }
+        for piece in extra {
+            if !right.is_empty() {
+                right.push_str("   ");
+            }
+            right.push_str(piece);
+        }
+        right.push_str("  ");
+        let mut left = format!("  {model}");
+        if with_hint && !hint.is_empty() {
+            left.push_str("   ");
+            left.push_str(hint);
+        }
+        (left, right)
+    };
+    let combos: [(bool, bool, bool, bool); 5] = [
+        (true, true, true, true),
+        (false, true, true, true),
+        (false, false, true, true),
+        (false, false, protected, true),
+        (false, false, protected, false),
+    ];
+    for (bar, with_cost, with_hint, with_box) in combos {
+        let mut n = if bar { nominal } else { 0 };
+        let (mut left, mut right) = build(n, with_cost, with_hint, with_box);
+        let mut over = ui::cwidth(&left) as i64 + ui::cwidth(&right) as i64 + 2 - width as i64;
+        if over > 0 && n as i64 - over >= BAR_MIN {
+            n = (n as i64 - over) as usize;
+            (left, right) = build(n, with_cost, with_hint, with_box);
+            over = 0;
+        }
+        if over <= 0 {
+            let used = ui::cwidth(&left) + ui::cwidth(&right);
+            return format!("{left}{}{right}", " ".repeat(width.saturating_sub(used)));
+        }
+    }
+    // Narrower still: what was just said, or the model.
+    if protected {
+        format!("  {hint}")
+    } else {
+        format!("  {}", ui::fit(model, width.saturating_sub(4).max(1)))
     }
 }
 
@@ -3673,7 +3767,7 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
         }
         let widget = Paragraph::new(Text::from(lines));
         frame.render_widget(widget, chunks[1]);
-        frame.render_widget(Paragraph::new(ui.footer_text()), chunks[2]);
+        frame.render_widget(Paragraph::new(ui.footer_text(width)), chunks[2]);
         return;
     }
     // Log height: input box grows with wrapped content, capped.
@@ -3772,7 +3866,7 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
         next += 1;
     }
 
-    let footer = Paragraph::new(ui.footer_text()).style(Style::default());
+    let footer = Paragraph::new(ui.footer_text(width)).style(Style::default());
     frame.render_widget(footer, chunks[next]);
 }
 
@@ -4229,6 +4323,14 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
             .and_then(Value::as_str)
             .unwrap_or("auto")
             .to_string(),
+        bar_kind: {
+            let kind = session::load_settings()
+                .get("context_bar")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if ["line", "wide", "block"].contains(&kind.as_str()) { kind } else { "wide".to_string() }
+        },
         hidden_steps: 0,
         replay_every: false,
         flash: None,
@@ -4476,6 +4578,44 @@ mod tests {
         r.tool = Some(("read_file".to_string(), json!({}).as_object().unwrap().clone()));
         assert!(busy_activity_lines(&mut r, 80, now).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn footer_line_wide_shows_model_hint_bar_and_cost() {
+        let line = build_footer_line(100, "fake · high", Some(0.25), "wide", "$0.05", "? for shortcuts", false);
+        assert!(line.starts_with("  fake · high   ? for shortcuts"), "{line:?}");
+        assert!(line.contains("context "), "{line:?}");
+        assert!(line.contains("25%"), "{line:?}");
+        assert!(line.contains("$0.05"), "{line:?}");
+        assert!(line.ends_with("  "), "{line:?}");
+        assert_eq!(ui::cwidth(&line), 100, "{line:?}");
+    }
+
+    #[test]
+    fn footer_line_gives_up_bar_then_hint_as_it_narrows() {
+        // 60 wide: no bar (percent stays), hint and cost fit
+        let line = build_footer_line(60, "fake · high", Some(0.25), "wide", "$0.05", "? for shortcuts", false);
+        assert!(line.contains("25% context"), "{line:?}");
+        assert!(line.contains("? for shortcuts"), "{line:?}");
+        assert!(line.contains("$0.05"), "{line:?}");
+        // 40 wide: the hint is given up before the percentage
+        let line = build_footer_line(40, "fake · high", Some(0.25), "wide", "$0.05", "? for shortcuts", false);
+        assert!(line.contains("25% context"), "{line:?}");
+        assert!(!line.contains("shortcuts"), "{line:?}");
+        // 24 wide: hint given up, model fitted
+        let line = build_footer_line(24, "fake · high", Some(0.25), "wide", "$0.05", "? for shortcuts", false);
+        assert!(!line.contains("shortcuts"), "{line:?}");
+        assert!(line.starts_with("  fake"), "{line:?}");
+        // no level and no tail: just model and hint
+        let line = build_footer_line(80, "fake · high", None, "wide", "", "? for shortcuts", false);
+        assert!(line.starts_with("  fake · high   ? for shortcuts"), "{line:?}");
+        assert_eq!(ui::cwidth(&line), 80, "{line:?}");
+    }
+
+    #[test]
+    fn footer_line_protected_hint_survives_narrow_rows() {
+        let line = build_footer_line(10, "fake · high", Some(0.25), "wide", "$0.05", "Copied 3 characters", true);
+        assert_eq!(line, "  Copied 3 characters");
     }
 
     #[test]

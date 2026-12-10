@@ -291,18 +291,20 @@ pub fn status_text(agent: &Agent) -> String {
 }
 
 pub fn context_share(agent: &Agent) -> Option<f64> {
-    if let Some(est) = agent.context_est {
-        if est > 0 {
-            return Some(agent.meta.last_context_tokens as f64 / est as f64);
-        }
+    // Upstream `context_share`: the share of the context window the last request used.
+    let window = agent.cfg.context_window.filter(|w| *w > 0)?;
+    let used = agent.meta.last_context_tokens;
+    if used == 0 {
+        return None;
     }
-    None
+    Some((used as f64 / window as f64).min(1.0))
 }
 
 pub fn footer_parts(agent: &Agent) -> (String, String) {
-    let status = status_text(agent);
-    let cost = cost_text(agent, true);
-    (status, cost)
+    // Upstream `footer_parts`: model and effort before the context bar, cost after.
+    let head = format!("{} · {}", agent.cfg.model, agent.cfg.reasoning_effort);
+    let cost = if agent.meta.cost_usd >= 0.01 { cost_text(agent, false) } else { String::new() };
+    (head, cost)
 }
 
 pub fn key_text(env: &str) -> String {

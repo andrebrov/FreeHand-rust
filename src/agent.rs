@@ -440,6 +440,10 @@ impl Agent {
             Ok(cfg) => {
                 self.max_turns_override = cfg.max_turns;
                 self.cfg = cfg;
+                // Upstream fills the model's context window at session start (`model_changes`).
+                if self.cfg.context_window.is_none() {
+                    self.cfg.context_window = crate::session::context_window(&self.cfg.model, None);
+                }
                 self.provider = ProviderKind::from_config(&self.cfg);
             }
             Err(e) => {
