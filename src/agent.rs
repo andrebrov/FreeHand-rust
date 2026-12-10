@@ -1025,7 +1025,7 @@ impl Agent {
             self.summary.clear();
             self.pending_summaries.clear();
             let (provider_kind, cfg, session_id) = (self.provider, self.cfg.clone(), self.meta.session_id.clone());
-            let sent = provider::send(provider_kind, &cfg, &session_id, key.as_deref(), plan, &body, |event, data| {
+            let sent = provider::send(provider_kind, &cfg, &session_id, key.as_deref(), plan, &body, self.steerable, false, |event, data| {
                 self.on_stream(event, data)
             });
             match sent {

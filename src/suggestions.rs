@@ -101,7 +101,7 @@ fn default_sender(agent: &mut Agent, text: &str, stop: &Arc<AtomicBool>) -> Resu
         provider::request_body(agent.provider, &agent.cfg, &agent.prompt, &agent.items, &agent.meta.session_id, plan);
     body["tools"] = json!([]);
     let key = agent.api_key_override.clone().or_else(|| provider::api_key(&agent.cfg));
-    provider::send(agent.provider, &agent.cfg, &agent.meta.session_id, key.as_deref(), plan, &body, |_, _| Ok(()))
+    provider::send(agent.provider, &agent.cfg, &agent.meta.session_id, key.as_deref(), plan, &body, agent.steerable, false, |_, _| Ok(()))
         .map_err(|e| e.to_string())
 }
 

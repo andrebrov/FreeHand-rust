@@ -1,4 +1,5 @@
 use crate::config::Config;
+use crate::config::MidTurnSteering;
 use crate::export::py_truthy;
 use crate::tools;
 use crate::util;
@@ -28,6 +29,34 @@ pub fn get(name: &str) -> ProviderInfo {
         CHAT => ProviderInfo { name: CHAT, api_base: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" },
         COPILOT => ProviderInfo { name: COPILOT, api_base: "https://api.githubcopilot.com", api_key_env: "COPILOT_GITHUB_TOKEN" },
         _ => ProviderInfo { name: RESPONSES, api_base: "https://api.openai.com/v1", api_key_env: "OPENAI_API_KEY" },
+    }
+}
+
+/// Whether this call goes over the WebSocket mode, where a message typed while the model works steers the
+/// running response (`response.steer`) instead of waiting for the next call. Only for an interface someone types
+/// into, and by default only where it exists: the GPT-6 family at OpenAI itself. `mid_turn_steering`: "auto",
+/// true or false. (Upstream `providers.py:359`.)
+pub fn steerable(cfg: &Config, agent_steerable: bool, ws_off: bool) -> bool {
+    match cfg.mid_turn_steering {
+        MidTurnSteering::Off => return false,
+        MidTurnSteering::On => return true,
+        MidTurnSteering::Auto => {}
+    }
+    if !agent_steerable || ws_off {
+        return false;
+    }
+    let host = url::Url::parse(&cfg.api_base)
+        .ok()
+        .and_then(|u| u.host_str().map(|s| s.to_string()))
+        .unwrap_or_default();
+    let slug = cfg.model.rsplit('/').next().unwrap_or("").to_lowercase();
+    host == "api.openai.com" && {
+        let rest = slug.strip_prefix("gpt-").unwrap_or("");
+        let major: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        major.parse::<u64>().map(|n| n >= 6).unwrap_or(false)
+            && (rest.len() > major.len()
+                && matches!(rest.as_bytes()[major.len()], b'.' | b'-' | b'_')
+                || rest.len() == major.len())
     }
 }
 
@@ -536,9 +565,16 @@ pub fn send(
     api_key: Option<&str>,
     _plan: bool,
     body: &Value,
+    steerable_agent: bool,
+    ws_off: bool,
     mut on_event: impl FnMut(&str, &Value) -> Result<()>,
 ) -> Result<Value> {
     let base = cfg.api_base.trim_end_matches('/').to_string();
+    // Upstream `Responses.send`/`steerable`: when the call would go over the WebSocket mode, the Rust
+    // build has no WebSocket transport yet, so it logs the deviation and falls back to HTTP.
+    if kind == ProviderKind::Responses && steerable(cfg, steerable_agent, ws_off) {
+        eprintln!("[harness] WebSocket steering transport not implemented in this build; falling back to HTTP for model {:?}", cfg.model);
+    }
     let (url, auth_header) = match kind {
         ProviderKind::Responses => (format!("{base}/responses"), "Authorization"),
         ProviderKind::Chat => (format!("{base}/chat/completions"), "Authorization"),
@@ -565,7 +601,8 @@ pub fn send(
             headers.insert("session_id", HeaderValue::from_str(&uuid.to_string())?);
         }
     }
-    let timeout = Duration::from_secs(600);
+    let timeout_ms = cfg.stream_idle_timeout_ms;
+    let timeout = Duration::from_secs(timeout_ms.saturating_div(1000));
     let client = Client::builder().timeout(timeout).build()?;
     let response = client.post(url).headers(headers).json(body).send()?;
     let status = response.status().as_u16();

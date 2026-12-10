@@ -5,6 +5,20 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MidTurnSteering {
+    Auto,
+    On,
+    Off,
+}
+
+impl Default for MidTurnSteering {
+    fn default() -> Self {
+        MidTurnSteering::Auto
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -40,6 +54,7 @@ pub struct Config {
     pub stream_max_retries: u32,
     pub unbounded_connection_retries: bool,
     pub stream_idle_timeout_ms: u64,
+    pub mid_turn_steering: MidTurnSteering,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -79,6 +94,7 @@ impl Default for Config {
             stream_max_retries: 5,
             unbounded_connection_retries: true,
             stream_idle_timeout_ms: 300_000,
+            mid_turn_steering: MidTurnSteering::Auto,
             extra: Map::new(),
         }
     }
