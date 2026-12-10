@@ -148,6 +148,90 @@ pub fn cmd_login_key(
     0
 }
 
+/// Save an API key under *name* in auth.json (nowhere else) and, when it is the only credential there
+/// is or *default* is set, make its provider (and service preset) the one new sessions use. Returns
+/// what to tell the person, and whether another provider/service is still the default. Upstream
+/// `save_key`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_key(
+    label: &str,
+    provider_name: Option<&str>,
+    name: &str,
+    key: &str,
+    default: bool,
+    service: Option<&str>,
+    places: &[(String, String)],
+    model: Option<&str>,
+) -> (Vec<String>, bool) {
+    let mut store = auth::read_store();
+    let copilot_ready = session::saved_api_key(Some("COPILOT_GITHUB_TOKEN")).is_some()
+        || std::env::var("GH_TOKEN").map(|v| !v.is_empty()).unwrap_or(false);
+    let others = store.has_login()
+        || copilot_ready
+        || KEY_SERVICES.iter().any(|(_, _, _, e)| session::saved_api_key(Some(e)).is_some());
+    if let Err(e) = store.set_api_key(name, Some(key)) {
+        return (vec![format!("Could not save the API key: {e}")], false);
+    }
+    let mut said = vec![format!(
+        "Saved in {} (only your account can read it). It is used when {name} is not set in the environment.",
+        auth::auth_path().display()
+    )];
+    let Some(provider_name) = provider_name else {
+        said.push(format!("Name it in the settings that use it: \"api_key_env\": \"{name}\"."));
+        return (said, false);
+    };
+    let extra = session::settings_for_service(service.unwrap_or(""), places, model);
+    let settings = session::read_settings().unwrap_or_else(|_| json!({}));
+    let current = settings.get("provider").and_then(Value::as_str).unwrap_or(provider::RESPONSES);
+    let same_service = current == provider_name
+        && extra
+            .as_object()
+            .map(|obj| obj.iter().all(|(k, v)| k == "model" || settings.get(k) == Some(v)))
+            .unwrap_or(true);
+    if default || (!same_service && !others) {
+        match session::set_default_provider(provider_name, Some(&extra)) {
+            Ok(dropped) => {
+                let gone = if dropped.is_empty() {
+                    ".".to_string()
+                } else {
+                    format!(
+                        " (removed the previous provider's {} from {}).",
+                        dropped.join(", "),
+                        session::settings_path().display()
+                    )
+                };
+                said.push(format!("New sessions use {label}{gone}"));
+                return (said, false);
+            }
+            Err(e) => {
+                said.push(format!("Saved the key, but the settings could not be updated: {e}"));
+                return (said, false);
+            }
+        }
+    }
+    (said, !same_service)
+}
+
+/// On a machine reached over SSH, or in a container, the browser that signs in is on another
+/// computer, and the sign-in ends at 127.0.0.1 on this one, which that browser cannot reach. What
+/// to do about it, or None here (upstream `remote_sign_in`).
+pub fn remote_sign_in(port: u16) -> Option<String> {
+    if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
+        return Some(format!(
+            "This is a remote machine: the sign-in ends at 127.0.0.1:{port} here. Forward that port from \
+             your own computer first (ssh -L {port}:127.0.0.1:{port} <this host>), then open the link there."
+        ));
+    }
+    if Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists() {
+        return Some(
+            "This is a container: the sign-in ends at 127.0.0.1:{port} inside it, which your browser cannot \
+             reach. Sign in on your own machine instead (see docs/container.md), or publish the port."
+                .replace("{port}", &port.to_string()),
+        );
+    }
+    None
+}
+
 /// `freehand login vertex[-claude]`: name the Google Cloud project; the sign-in itself is Google's
 /// (`gcloud auth application-default login`), which Freehand only reads. Upstream `login_google`.
 pub fn cmd_login_google(service: &str, places: &[(String, String)]) -> i32 {
@@ -206,6 +290,23 @@ fn revoke_refresh_token(account: &auth::Account) -> bool {
     false
 }
 
+/// Revoke the ChatGPT sign-in and clear it from the store; whether revocation was confirmed.
+/// Upstream `auth.logout`.
+pub fn logout_chatgpt() -> bool {
+    let Some(account) = auth::active_account() else { return true };
+    if account.refresh_token.is_empty() {
+        return true;
+    }
+    let revoked = revoke_refresh_token(&account);
+    let mut store = auth::read_store();
+    store.accounts.remove(&account.subject);
+    if store.active.as_deref() == Some(account.subject.as_str()) {
+        store.active = None;
+    }
+    let _ = auth::write_store(&store);
+    revoked
+}
+
 /// `freehand logout [service] [--key-env NAME]`. Upstream `cmd_logout`.
 pub fn cmd_logout(service: &str, key_env: Option<&str>) -> i32 {
     if service == "copilot" && key_env.is_none() {
@@ -245,12 +346,7 @@ pub fn cmd_logout(service: &str, key_env: Option<&str>) -> i32 {
         println!("Not signed in.");
         return 0;
     }
-    let revoked = revoke_refresh_token(&account);
-    store.accounts.remove(&account.subject);
-    if store.active.as_deref() == Some(account.subject.as_str()) {
-        store.active = None;
-    }
-    let _ = auth::write_store(&store);
+    let revoked = logout_chatgpt();
     if revoked {
         println!("Signed out; the refresh token was revoked.");
     } else {

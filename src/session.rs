@@ -211,6 +211,30 @@ pub fn sync_connection(data: &mut Value) {
     }
 }
 
+/// What an address's *place* accepts, and how to ask for it (upstream `PLACES`).
+const PLACES: &[(&str, &str, &str)] = &[
+    ("region", r"[a-z]{2}(?:-[a-z]+)+-\d{1,2}", "a region name like us-east-1"),
+    ("resource", r"[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?", "a resource name like my-resource"),
+    ("project", r"[a-z][a-z0-9-]{4,28}[a-z0-9]", "a Google Cloud project ID like my-project"),
+];
+
+/// What is wrong with *value* for an address's *place*, in words for the
+/// person; None when nothing is (upstream `place_problem`).
+pub fn place_problem(place: &str, value: &str) -> Option<String> {
+    let (_, pattern, what) = PLACES.iter().find(|(p, _, _)| *p == place)?;
+    if value.is_empty() {
+        return Some(format!("Enter {what}."));
+    }
+    let re = regex::Regex::new(&format!("^(?:{pattern})$")).ok()?;
+    if re.is_match(value) {
+        None
+    } else if value.contains('\'') || value.contains('\\') {
+        Some(format!("{value:?} is not {what}."))
+    } else {
+        Some(format!("'{value}' is not {what}."))
+    }
+}
+
 /// What *service*'s address leaves open, each with the value offered first.
 pub fn service_places(service: &str) -> HashMap<String, String> {
     let mut places = HashMap::new();
@@ -259,6 +283,32 @@ pub fn service_settings(service: &str) -> Value {
         return Value::Object(out);
     }
     json!({})
+}
+
+/// `service_settings` with the person's own *places* (and a deployment
+/// *model*) filled in (upstream `service_settings(service, places, model)`).
+pub fn settings_for_service(service: &str, places: &[(String, String)], model: Option<&str>) -> Value {
+    let Some(preset) = services().get(service) else { return json!({}) };
+    let Some(api_base) = preset.get("api_base").and_then(Value::as_str).filter(|b| !b.is_empty()) else {
+        return json!({});
+    };
+    let mut base = api_base.to_string();
+    for (place, offered) in service_places(service) {
+        let asked = places.iter().rev().find(|(p, _)| *p == place).map(|(_, v)| v.as_str());
+        let value = asked.filter(|v| !v.trim().is_empty()).unwrap_or(&offered).trim();
+        base = base.replace(&format!("{{{place}}}"), value);
+    }
+    let mut out = serde_json::Map::new();
+    out.insert("api_base".to_string(), json!(base));
+    for k in ["api_key_env", "model", "auth"] {
+        if let Some(v) = preset.get(k) {
+            out.insert(k.to_string(), v.clone());
+        }
+    }
+    if let Some(model) = model {
+        out.insert("model".to_string(), json!(model));
+    }
+    Value::Object(out)
 }
 
 /// The preset an address belongs to, in whichever region it names; None for an address of the person's own.
@@ -2041,5 +2091,32 @@ mod tests {
         let found = skills_with_home(cwd.path(), false, home.path());
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].description, "mine");
+    }
+
+    #[test]
+    fn place_problem_words() {
+        assert_eq!(place_problem("region", ""), Some("Enter a region name like us-east-1.".into()));
+        assert_eq!(place_problem("region", "us-east-1"), None);
+        assert_eq!(
+            place_problem("region", "nowhere"),
+            Some("'nowhere' is not a region name like us-east-1.".into())
+        );
+        assert_eq!(place_problem("resource", "my-resource"), None);
+        assert_eq!(
+            place_problem("project", "x"),
+            Some("'x' is not a Google Cloud project ID like my-project.".into())
+        );
+        assert_eq!(place_problem("project", "my-project-1"), None);
+        assert_eq!(place_problem("no-such-place", "x"), None);
+    }
+
+    #[test]
+    fn settings_for_service_fills_places_and_model() {
+        let v = settings_for_service("azure", &[("resource".into(), "myres".into())], Some("my-deploy"));
+        assert_eq!(v["api_base"], "https://myres.openai.azure.com/openai/v1");
+        assert_eq!(v["api_key_env"], "AZURE_OPENAI_API_KEY");
+        assert_eq!(v["model"], "my-deploy");
+        let v = settings_for_service("openai", &[], None);
+        assert_eq!(v, json!({}));
     }
 }

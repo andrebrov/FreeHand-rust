@@ -141,6 +141,9 @@ struct Ui {
     vi: ViState,
     help: bool,
     help_page: usize,
+    /// Nothing to sign requests with yet: the sign-in list is offered once
+    /// at startup (upstream `setup_due`).
+    setup_due: bool,
 }
 
 fn fresh_agent(dir: &Path) -> Agent {
@@ -344,6 +347,16 @@ impl Ui {
         self.print_lines("notice", &lines);
     }
 
+    /// Upstream `say(text, kind)`: a line in the conversation in *kind*'s style.
+    fn say(&mut self, text: &str, kind: &str) {
+        let mut lines = Vec::new();
+        if let Ok(mut r) = self.renderer.lock() {
+            r.info(text, kind);
+            lines = r.take_lines();
+        }
+        self.print_lines(kind, &lines);
+    }
+
     fn drain_channel(&mut self) {
         loop {
             match self.rx.try_recv() {
@@ -520,6 +533,7 @@ impl Ui {
                 "help" | "quit" | "exit" | "q" | "new" | "transcript" | "status" | "model"
                     | "effort" | "thinking" | "resume" | "rename" | "fork" | "branch" | "diff"
                     | "copy" | "export" | "usage" | "skills" | "undo" | "theme" | "mouse" | "vim"
+                    | "login" | "logout"
             ) {
                 return;
             }
@@ -530,6 +544,16 @@ impl Ui {
             match expanded {
                 Some(expanded) => self.start_turn(expanded),
                 None => self.notice(&format!("unknown command /{name}")),
+            }
+            return;
+        }
+        if !self.busy && self.credentials_missing() {
+            // Nothing to sign requests with: the message waits in the input
+            // while the person signs in (upstream `handle`).
+            let len = text.chars().count();
+            self.input.set_document(&text, len);
+            if self.login() {
+                self.say("Your message is back in the input: Enter sends it.", "dim");
             }
             return;
         }
@@ -702,6 +726,14 @@ impl Ui {
                 });
                 false
             }
+            "login" => {
+                self.login();
+                false
+            }
+            "logout" => {
+                self.logout();
+                false
+            }
             "mouse" => {
                 self.mouse_capture = if arg == "on" {
                     true
@@ -724,6 +756,504 @@ impl Ui {
                 false
             }
             _ => false,
+        }
+    }
+
+    /// This session's config as a JSON value (upstream `agent.cfg`).
+    fn cfg_value(&self) -> Value {
+        self.agent
+            .as_ref()
+            .map(|a| serde_json::to_value(&a.cfg).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null)
+    }
+
+    fn credentials_missing(&self) -> bool {
+        session::credentials_problem(&self.cfg_value()).is_some()
+    }
+
+    /// Whether any credential exists at all (upstream `credentials()` non-empty).
+    fn has_any_credential(&self) -> bool {
+        let store = auth::read_store();
+        if store.active.as_ref().map(|id| store.accounts.get(id))
+            .map(|a| a.map(|a| !a.refresh_token.is_empty()).unwrap_or(false))
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        if session::saved_api_key(Some("COPILOT_GITHUB_TOKEN")).is_some()
+            || std::env::var("GH_TOKEN").map(|v| !v.is_empty()).unwrap_or(false)
+        {
+            return true;
+        }
+        crate::cli_cmds::KEY_SERVICES.iter().any(|(_, _, _, e)| {
+            std::env::var(e).map(|v| !v.is_empty()).unwrap_or(false)
+                || store.api_keys().contains_key(*e)
+        })
+    }
+
+    /// The boundary this session runs in, for a session that takes its place
+    /// (upstream `permissions`).
+    fn permissions(&self) -> Value {
+        let cfg = self.cfg_value();
+        let mut out = serde_json::Map::new();
+        for k in ui::PERMISSION_KEYS {
+            if let Some(v) = cfg.get(*k) {
+                out.insert(k.to_string(), v.clone());
+            }
+        }
+        Value::Object(out)
+    }
+
+    /// One modal `select` (upstream `select`): the picked row, or None.
+    fn pick(&self, title: &str, rows: Vec<(String, String)>, subtitle: &str, filterable: bool) -> Option<usize> {
+        match crate::tui::run_select(title, rows, subtitle, 0, filterable, None) {
+            Some(SelectOutcome::Pick(Some(i))) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// What the service's address leaves open (upstream `ask_places`); None
+    /// when the person stops, and then nothing is saved.
+    fn ask_places(&mut self, service: &str, label: &str) -> Option<Vec<(String, String)>> {
+        let hints = [
+            ("region", "Where its models are called, like us-east-1 or eu-west-1."),
+            ("resource", "Your resource's name, as it appears in its endpoint address."),
+            ("project", "Your Google Cloud project's ID, as `gcloud config get project` shows it."),
+        ];
+        let offered = session::service_places(service);
+        let preset_base = session::services()
+            .get(service)
+            .and_then(|p| p.get("api_base"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut order: Vec<String> = Vec::new();
+        for part in preset_base.split('{').skip(1) {
+            if let Some(end) = part.find('}') {
+                let name = part[..end].to_string();
+                if !order.contains(&name) {
+                    order.push(name);
+                }
+            }
+        }
+        let mut places: Vec<(String, String)> = Vec::new();
+        for place in &order {
+            let hint = hints.iter().find(|(p, _)| p == place).map(|(_, h)| *h).unwrap_or("");
+            let default = offered.get(place).cloned().unwrap_or_default();
+            let title = format!("{label} {place}");
+            // The modal loops leave raw mode off; resume_terminal at the
+            // end of the flow turns it (and the alt screen) back on.
+            let answer = crate::tui::run_ask(&title, hint, &default, false)?;
+            let value = answer.trim().to_string();
+            if let Some(problem) = session::place_problem(place, &value) {
+                self.say(&format!("{problem} Nothing was saved."), "dim");
+                return None;
+            }
+            places.push((place.clone(), value));
+        }
+        Some(places)
+    }
+
+    /// Ask for an API key without showing it and save it (upstream `login_key`).
+    fn login_key(&mut self, service: &str, default: bool) {
+        let Some((label, provider_name, name)) = crate::cli_cmds::key_service(service) else {
+            return;
+        };
+        let Some(places) = self.ask_places(service, label) else { return };
+        let preset = session::services().get(service).cloned().unwrap_or(Value::Null);
+        let mut model: Option<String> = None;
+        let deployment = preset
+            .get("deployment")
+            .map(|v| v.as_bool().unwrap_or(!v.is_null()))
+            .unwrap_or(false);
+        if deployment {
+            let offered = preset.get("model").and_then(Value::as_str).unwrap_or("");
+            let title = format!("{label} deployment name");
+            match crate::tui::run_ask(
+                &title,
+                "The name the model was given when it was deployed.",
+                offered,
+                false,
+            ) {
+                Some(m) if !m.trim().is_empty() => model = Some(m.trim().to_string()),
+                _ => return,
+            }
+        }
+        let where_path = ui::short_path(&auth::auth_path());
+        let key = crate::tui::run_secret(
+            &format!("{label} API key"),
+            &format!(
+                "Paste or type it; it is not shown. It is saved in {where_path}, which only your account can read."
+            ),
+        );
+        let Some(key) = key.filter(|k| !k.is_empty()) else {
+            self.say("No key given; nothing was saved.", "dim");
+            return;
+        };
+        let (said, other_default) = crate::cli_cmds::save_key(
+            label,
+            Some(provider_name),
+            name,
+            &key,
+            default,
+            Some(service),
+            &places,
+            model.as_deref(),
+        );
+        self.say(&format!("{label} API key saved in {where_path}."), "ok");
+        for line in said.iter().skip(1) {
+            self.say(line, "dim");
+        }
+        if std::env::var(name).map(|v| !v.is_empty()).unwrap_or(false) {
+            self.say(
+                &format!("{name} is set in the environment and comes first; the saved key is used when it is not."),
+                "dim",
+            );
+        }
+        if other_default
+            && self.pick(
+                &format!("Use {label} for new sessions?"),
+                vec![
+                    ("Yes".to_string(), format!("new sessions use {label} and its models")),
+                    (
+                        "No".to_string(),
+                        format!("keep the provider you have; `freehand --provider {provider_name}` uses this key"),
+                    ),
+                ],
+                "",
+                false,
+            ) == Some(0)
+        {
+            let extra = session::settings_for_service(service, &places, model.as_deref());
+            match session::set_default_provider(provider_name, Some(&extra)) {
+                Ok(dropped) => {
+                    let gone = if dropped.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " (removed the previous provider's {} from {})",
+                            dropped.join(", "),
+                            ui::short_path(&session::settings_path())
+                        )
+                    };
+                    self.say(&format!("New sessions use {label}{gone}."), "dim");
+                }
+                Err(e) => self.say(&format!("Saved the key, but the settings could not be updated: {e}"), "err"),
+            }
+        }
+    }
+
+    /// Point new sessions at a Vertex AI service (upstream `login_google`).
+    fn login_google(&mut self, service: &str) {
+        let Some((_, label, provider_name)) =
+            crate::cli_cmds::GOOGLE_SERVICES.iter().find(|(s, _, _)| *s == service).cloned()
+        else {
+            return;
+        };
+        let problem = auth::google_problem();
+        if problem.as_deref() == Some(auth::GOOGLE_INSTALL) {
+            if let Some(p) = &problem {
+                self.say(p, "dim");
+            }
+            return;
+        }
+        let Some(places) = self.ask_places(service, label) else { return };
+        let extra = session::settings_for_service(service, &places, None);
+        let project = places.iter().find(|(p, _)| p == "project").map(|(_, v)| v.as_str()).unwrap_or("");
+        match session::set_default_provider(provider_name, Some(&extra)) {
+            Ok(dropped) => {
+                let gone = if dropped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (removed the previous provider's {})", dropped.join(", "))
+                };
+                self.say(&format!("New sessions use {label} in the project {project}{gone}."), "ok");
+            }
+            Err(e) => {
+                self.say(&format!("Saved the settings, but they could not be saved: {e}"), "err");
+                return;
+            }
+        }
+        if let Some(p) = &problem {
+            self.say(p, "dim");
+        }
+    }
+
+    /// Sign in with ChatGPT (upstream `login_chatgpt`). Deviation: the Rust
+    /// build's sign-in is the paste-back callback flow of `auth::login`
+    /// (the same one `freehand login` uses), run on the plain terminal.
+    fn login_chatgpt(&mut self) {
+        if let Some(hint) = crate::cli_cmds::remote_sign_in(1455) {
+            self.say(&hint, "warn");
+        }
+        let before: Vec<String> = auth::read_store().accounts.keys().cloned().collect();
+        self.suspend_terminal();
+        let result = auth::login(None, None, None, None);
+        self.resume_terminal();
+        self.full_redraw = true;
+        let v = match result {
+            Ok(v) => v,
+            Err(e) => {
+                self.say(&format!("Sign-in failed: {e:#}"), "err");
+                return;
+            }
+        };
+        let subject = v.get("subject").and_then(Value::as_str).unwrap_or("").to_string();
+        let email = v.get("email").and_then(Value::as_str).unwrap_or("").to_string();
+        if auth::active_account().map(|a| !a.plan_usage).unwrap_or(false) {
+            self.say(
+                "Plan usage was not granted, so Freehand cannot use your ChatGPT plan with this sign-in. \
+                 /login again and allow it, or save an API key.",
+                "warn",
+            );
+            return;
+        }
+        let who = if email.is_empty() { subject.clone() } else { email };
+        self.say(&format!("Signed in with ChatGPT as {who}."), "ok");
+        if !before.contains(&subject) {
+            self.say(
+                &format!(
+                    "You're using your ChatGPT plan — Freehand's requests count toward your ChatGPT plan \
+                     usage. Manage usage: {}",
+                    auth::USAGE_URL
+                ),
+                "ok",
+            );
+        }
+    }
+
+    /// After a sign-in: can this session use it? (upstream `adopt_credentials`).
+    fn adopt_credentials(&mut self) -> bool {
+        if !self.credentials_missing() {
+            return true;
+        }
+        let Some(agent) = self.agent.as_ref() else { return false };
+        if !agent.items.is_empty() || self.busy {
+            return false;
+        }
+        let before_dir = agent.h.clone();
+        let cwd = workdir_of(agent);
+        let perms = self.permissions();
+        let Ok(d) = session::create(Some(&cwd), true, Some(&perms), true, None) else {
+            return false;
+        };
+        let cfg = util::read_json(&d.join("config.json"))
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| json!({}));
+        let usable = session::credentials_problem(&cfg).is_none();
+        ui::discard(if usable { &before_dir } else { &d });
+        if usable {
+            let model = cfg.get("model").and_then(Value::as_str).unwrap_or("");
+            let provider_name = cfg.get("provider").and_then(Value::as_str).unwrap_or("");
+            self.switch_to_dir_msg(&d, Some(format!("This session now uses {model} ({provider_name}).")));
+        }
+        usable
+    }
+
+    /// The modal loops draw downward from the cursor; from the input that
+    /// runs off the bottom of the screen, so start them at the top.
+    fn modal_home(&self) {
+        let mut out = std::io::stdout().lock();
+        let _ = execute!(out, crossterm::cursor::MoveTo(0, 0));
+        let _ = out.flush();
+    }
+
+    /// The ways to give Freehand something to sign its requests with, as a
+    /// list to pick from (upstream `login`). Returns whether this session
+    /// has it afterwards.
+    fn login(&mut self) -> bool {
+        self.modal_home();
+        let ready = self.login_inner();
+        self.resume_terminal();
+        self.full_redraw = true;
+        ready
+    }
+
+    fn login_inner(&mut self) -> bool {
+        let missing = self.credentials_missing();
+        let rows: Vec<(String, String)> = [
+            ("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
+            ("Paste an OpenAI API key", "kept in auth.json, never shown"),
+            ("Paste an Anthropic API key", "for Claude models; kept the same way"),
+            ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
+            ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK"),
+        ]
+        .iter()
+        .map(|(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+        let subtitle = format!(
+            "{}{}",
+            if missing { "Nothing to sign requests with yet. " } else { "" },
+            "Pick how the model is reached; /login brings this list back."
+        );
+        let pick = self.pick(if missing { "Set up Freehand" } else { "Sign in" }, rows, &subtitle, false);
+        if pick == Some(3) {
+            let other: Vec<String> = crate::cli_cmds::KEY_SERVICES
+                .iter()
+                .map(|(s, ..)| *s)
+                .chain(crate::cli_cmds::GOOGLE_SERVICES.iter().map(|(s, ..)| *s))
+                .filter(|s| *s != "openai" && *s != "anthropic")
+                .map(|s| s.to_string())
+                .collect();
+            let mut rows: Vec<(String, String)> = other
+                .iter()
+                .map(|k| {
+                    let label = crate::cli_cmds::key_service(k)
+                        .map(|(l, _, _)| l.to_string())
+                        .or_else(|| {
+                            crate::cli_cmds::GOOGLE_SERVICES
+                                .iter()
+                                .find(|(s, ..)| s == k)
+                                .map(|(_, l, _)| (*l).to_string())
+                        })
+                        .unwrap_or_default();
+                    let model = session::services()
+                        .get(k.as_str())
+                        .and_then(|p| p.get("model"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    (label, model)
+                })
+                .collect();
+            rows.push((
+                "A gateway or a local server".to_string(),
+                "LiteLLM, Ollama, vLLM: how to set one up".to_string(),
+            ));
+            let got = self.pick(
+                "Which service?",
+                rows,
+                "Its API key (for Vertex AI, the project) is asked for next; a key is kept in auth.json.",
+                true,
+            );
+            let Some(got) = got else { return !missing };
+            if got < other.len() {
+                let svc = other[got].clone();
+                if crate::cli_cmds::GOOGLE_SERVICES.iter().any(|(s, ..)| *s == svc) {
+                    self.login_google(&svc);
+                } else {
+                    self.login_key(&svc, true);
+                }
+                return self.adopt_credentials();
+            }
+            self.say(
+                &format!(
+                    "A gateway (LiteLLM, OpenRouter) or a local server (Ollama, vLLM) is named in {}: \
+                     \"api_base\" and \"provider\", or \"gateway\" for one that serves several model families. \
+                     `freehand login --key-env NAME` saves its key.\nHow to: docs/gateway.md · {}",
+                    ui::short_path(&session::settings_path()),
+                    ui::GATEWAY_DOC
+                ),
+                "info",
+            );
+            return !missing;
+        }
+        if pick == Some(4) {
+            // Deviation: Copilot sign-in goes through the official SDK runtime, which this build
+            // does not bundle (the paste-back ChatGPT sign-in and API keys work).
+            self.say(
+                "GitHub Copilot sign-in uses the official Copilot SDK runtime, which this Rust build does not \
+                 bundle. Use `freehand login` (ChatGPT) or `freehand login openai` (an API key) instead.",
+                "err",
+            );
+        } else if pick == Some(0) {
+            self.login_chatgpt();
+        } else if pick == Some(1) || pick == Some(2) {
+            self.login_key(if pick == Some(1) { "openai" } else { "anthropic" }, false);
+        }
+        let ready = if pick.is_some() { self.adopt_credentials() } else { !missing };
+        if missing && !ready {
+            self.say("Nothing to sign requests with yet: /login brings the choices back.", "warn");
+        }
+        ready
+    }
+
+    /// Remove a credential: the one there is, or the one picked when there
+    /// are several (upstream `logout`).
+    fn logout(&mut self) {
+        self.modal_home();
+        self.logout_inner();
+        self.resume_terminal();
+        self.full_redraw = true;
+    }
+
+    fn logout_inner(&mut self) {
+        let store = auth::read_store();
+        let mut found: Vec<(String, String, String)> = Vec::new();
+        if let Some(acct) = store.active.as_ref().and_then(|id| store.accounts.get(id)) {
+            if !acct.refresh_token.is_empty() {
+                found.push(("chatgpt".to_string(), "ChatGPT sign-in".to_string(), acct.email.clone()));
+            }
+        }
+        for name in store.api_keys().keys() {
+            let service = crate::cli_cmds::KEY_SERVICES
+                .iter()
+                .find(|(_, _, _, e)| *e == name)
+                .map(|(_, l, _, _)| *l);
+            let label = service.map(|s| format!("{s} API key")).unwrap_or_else(|| format!("API key {name}"));
+            found.push((name.clone(), label, format!("saved as {name}")));
+        }
+        if found.is_empty() {
+            let suffix = if self.has_any_credential() {
+                " A key in the environment is not Freehand's to remove."
+            } else {
+                ""
+            };
+            self.say(
+                &format!("Nothing to remove: no ChatGPT sign-in and no saved API key.{suffix}"),
+                "dim",
+            );
+            return;
+        }
+        let mut chosen: Vec<(String, String, String)> = found.clone();
+        if found.len() > 1 {
+            let mut rows: Vec<(String, String)> =
+                found.iter().map(|(_, l, d)| (l.clone(), d.clone())).collect();
+            rows.push(("All of them".to_string(), "the sign-in and every saved key".to_string()));
+            let Some(pick) = self.pick(
+                "Remove which credential?",
+                rows,
+                "It is removed from auth.json; a key in the environment is not touched.",
+                false,
+            ) else {
+                return;
+            };
+            if pick < found.len() {
+                chosen = vec![found[pick].clone()];
+            }
+        }
+        for (what, label, _) in &chosen {
+            if what == "chatgpt" {
+                let (done, got) = crate::tui::run_wait(
+                    "Revoking the ChatGPT sign-in",
+                    None,
+                    move || Ok::<bool, String>(crate::cli_cmds::logout_chatgpt()),
+                );
+                let revoked = got.and_then(|r| r.ok()).unwrap_or(false);
+                self.say(
+                    if done && revoked {
+                        "Signed out of ChatGPT."
+                    } else if done {
+                        "Signed out of ChatGPT here; revocation was not confirmed."
+                    } else {
+                        "Still revoking the ChatGPT sign-in in the background."
+                    },
+                    "info",
+                );
+            } else {
+                let mut store = auth::read_store();
+                let _ = store.set_api_key(what, None);
+                let env_note = if std::env::var(what).map(|v| !v.is_empty()).unwrap_or(false) {
+                    format!(" {what} is still set in the environment and stays in use.")
+                } else {
+                    String::new()
+                };
+                self.say(&format!("Removed the saved {label}.{env_note}"), "info");
+            }
+        }
+        if self.credentials_missing() {
+            self.say("This session has nothing to sign requests with now: /login.", "warn");
         }
     }
 
@@ -3663,7 +4193,9 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         vi: ViState::new(),
         help: false,
         help_page: 0,
+        setup_due: false,
     };
+    ui.setup_due = ui.credentials_missing();
     let has_items = ui.agent.as_ref().map(|a| !a.items.is_empty()).unwrap_or(false);
     ui.refresh_menu_sources();
     ui.print_banner();
@@ -3720,7 +4252,21 @@ fn event_loop(
     ui: &mut Ui,
     first: Option<String>,
 ) -> Result<()> {
-    if let Some(first) = first {
+    // Nothing to sign requests with: offer the ways to get it once, before
+    // the first message (upstream `setup_due` in the loop).
+    let mut held_first = first;
+    if ui.setup_due {
+        ui.setup_due = false;
+        ui.login();
+        if ui.credentials_missing() {
+            if let Some(first) = held_first.take() {
+                let len = first.chars().count();
+                ui.input.set_document(&first, len);
+                ui.refresh_menu();
+            }
+        }
+    }
+    if let Some(first) = held_first {
         let expanded = ui.agent.as_ref().and_then(|agent| {
             usercommands::expand(&workdir_of(agent), &first, trusted(agent), COMMAND_NAMES)
         });

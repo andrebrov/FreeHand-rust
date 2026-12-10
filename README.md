@@ -23,7 +23,6 @@ Known gaps, all tracked in `PARITY.md`:
   applies at the text level only;
 - the provider client is buffered (no streaming token deltas, no live bash
   tail while a turn runs; Ctrl-O toggles the flag for later groups);
-- in-TUI `/login`/`/logout` is still pending;
 - Copilot session execution stays with the upstream Python adapter process
   (there is no Rust Copilot SDK); the pure-logic bridge is ported.
 
@@ -84,7 +83,7 @@ acp        ACP v1 agent over stdio for editors and other clients
 Slash commands: `/new`, `/resume`, `/rename`, `/fork` (`/branch`), `/status`,
 `/transcript`, `/model [name]`, `/effort`, `/thinking`, `/diff`, `/undo`,
 `/copy [N|code]`, `/export [path]`, `/usage`, `/skills`, `/mcp`, `/context`,
-`/theme`, `/mouse`, `/help`, `/quit`. Type `/` or `@` for the completion menu;
+`/theme`, `/mouse`, `/help`, `/login`, `/logout`, `/quit`. Type `/` or `@` for the completion menu;
 `!cmd` runs a shell command whose output the model sees (`!!cmd` keeps it
 private). Messages typed while a turn runs queue and send as one follow-up.
 
@@ -135,7 +134,7 @@ and `src/ui.rs` (renderer state machine). `src/agent.rs` is the agent loop;
 HTTP workbench; `src/acp_mcp.rs`, `src/control.rs`, `src/daemon.rs` cover
 ACP/MCP daemon plumbing.
 
-Tests: `cargo test` (323 unit tests plus binary integration suites). TUI
+Tests: `cargo test` (325 unit tests plus binary integration suites). TUI
 behavior changes are verified with PTY probes that drive the real binary in a
 pseudo-terminal against seeded sessions.
 

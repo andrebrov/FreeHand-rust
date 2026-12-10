@@ -10,6 +10,8 @@ use std::path::PathBuf;
 
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
+pub const GOOGLE_INSTALL: &str = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'";
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct AuthStore {
