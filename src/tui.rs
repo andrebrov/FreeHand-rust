@@ -1126,6 +1126,2206 @@ impl InputBuffer {
     }
 }
 
+/// Prompt-toolkit `InputMode` (vi editing): insert, navigation (normal),
+/// replace and replace-single.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViMode {
+    Insert,
+    Navigation,
+    Replace,
+    ReplaceSingle,
+}
+
+/// One key press as the vi layer sees it (the TUI maps crossterm events;
+/// keys the vi layer does not own come back as `ViOutcome::Fallthrough`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViKey {
+    Char(char),
+    CtrlChar(char),
+    Esc,
+    Enter,
+    Backspace,
+    Delete,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    Insert,
+}
+
+/// What applying a vi key did. History motions are reported back because
+/// the buffer history lives in the TUI (prompt_toolkit's `auto_up` /
+/// `auto_down` / `go_to_history`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ViOutcome {
+    Consumed,
+    Fallthrough,
+    HistoryUp { count: usize, to_start: bool },
+    HistoryDown { count: usize, to_start: bool },
+    HistoryTo(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ViOp {
+    Delete,
+    Change,
+    Yank,
+    Indent,
+    Unindent,
+    Lower,
+    Upper,
+    SwapCase,
+    Rot13,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ObjKind {
+    Exclusive,
+    Inclusive,
+    Linewise,
+}
+
+/// A prompt_toolkit `TextObject`: `start`/`end` relative to the cursor
+/// (`end` stays 0 for plain motions).
+#[derive(Clone, Copy, Debug)]
+struct TextObj {
+    start: i64,
+    end: i64,
+    kind: ObjKind,
+}
+
+impl TextObj {
+    fn new(start: i64) -> Self {
+        Self { start, end: 0, kind: ObjKind::Exclusive }
+    }
+    fn incl(start: i64) -> Self {
+        Self { start, end: 0, kind: ObjKind::Inclusive }
+    }
+    fn linewise(start: i64) -> Self {
+        Self { start, end: 0, kind: ObjKind::Linewise }
+    }
+    fn range(start: i64, end: i64) -> Self {
+        Self { start, end, kind: ObjKind::Exclusive }
+    }
+    fn sorted(&self) -> (i64, i64) {
+        if self.start < self.end {
+            (self.start, self.end)
+        } else {
+            (self.end, self.start)
+        }
+    }
+    /// `operator_range` absolute [start, end) character indices.
+    fn operator_range(&self, doc: &ViDoc) -> (usize, usize) {
+        let (mut start, mut end) = self.sorted();
+        let cur = doc.cur as i64;
+        if self.kind == ObjKind::Exclusive
+            && doc.col_of((end + cur).clamp(0, doc.len() as i64) as usize) == 0
+        {
+            end -= 1;
+        }
+        if self.kind == ObjKind::Inclusive {
+            end += 1;
+        }
+        if self.kind == ObjKind::Linewise {
+            let s_abs = (start + cur).clamp(0, doc.len() as i64) as usize;
+            let e_abs = (end + cur).clamp(0, doc.len() as i64) as usize;
+            start = doc.line_start(doc.row_of(s_abs)) as i64 - cur;
+            end = doc.line_end(doc.row_of(e_abs)) as i64 - cur;
+        }
+        let s = (start + cur).clamp(0, doc.len() as i64) as usize;
+        let e = (end + cur).clamp(0, doc.len() as i64) as usize;
+        (s.min(e), s.max(e))
+    }
+}
+
+/// Character-indexed view of the buffer for vi motions (the Rust mirror of
+/// prompt_toolkit's `Document` relative-position helpers).
+struct ViDoc<'a> {
+    t: &'a [char],
+    cur: usize,
+}
+
+impl<'a> ViDoc<'a> {
+    fn len(&self) -> usize {
+        self.t.len()
+    }
+    fn row_of(&self, pos: usize) -> usize {
+        self.t[..pos.min(self.len())].iter().filter(|&&c| c == '\n').count()
+    }
+    fn col_of(&self, pos: usize) -> usize {
+        pos.min(self.len()) - self.line_start(self.row_of(pos))
+    }
+    fn line_start(&self, row: usize) -> usize {
+        let mut r = 0;
+        for (i, &c) in self.t.iter().enumerate() {
+            if r == row {
+                return i;
+            }
+            if c == '\n' {
+                r += 1;
+                if r == row {
+                    return i + 1;
+                }
+            }
+        }
+        // Past the last line: the document end (or the last line's start
+        // when row counts the non-existent line after a trailing newline).
+        if row == self.line_count() - 1 {
+            match self.t.iter().rposition(|&c| c == '\n') {
+                Some(p) => p + 1,
+                None => 0,
+            }
+        } else {
+            self.len()
+        }
+    }
+    fn line_end(&self, row: usize) -> usize {
+        let start = self.line_start(row);
+        match self.t[start..].iter().position(|&c| c == '\n') {
+            Some(off) => start + off,
+            None => self.len(),
+        }
+    }
+    fn line_count(&self) -> usize {
+        1 + self.t.iter().filter(|&&c| c == '\n').count()
+    }
+    fn translate(&self, row: usize, col: usize) -> usize {
+        let row = row.min(self.line_count() - 1);
+        (self.line_start(row) + col).min(self.line_end(row))
+    }
+    fn line_bounds(&self, row: usize) -> (usize, usize) {
+        (self.line_start(row), self.line_end(row))
+    }
+    fn cur_line(&self) -> (usize, usize) {
+        self.line_bounds(self.row_of(self.cur))
+    }
+    fn left_rel(&self, count: usize) -> i64 {
+        -(self.col_of(self.cur).min(count) as i64)
+    }
+    fn right_rel(&self, count: usize) -> i64 {
+        let (_, e) = self.cur_line();
+        ((e - self.cur).min(count)) as i64
+    }
+    fn up_rel(&self, count: usize) -> i64 {
+        let row = self.row_of(self.cur);
+        self.translate(row.saturating_sub(count), self.col_of(self.cur)) as i64 - self.cur as i64
+    }
+    fn down_rel(&self, count: usize) -> i64 {
+        let row = self.row_of(self.cur);
+        self.translate(row + count, self.col_of(self.cur)) as i64 - self.cur as i64
+    }
+    fn start_of_line_rel(&self, after_ws: bool) -> i64 {
+        let (s, e) = self.cur_line();
+        if after_ws {
+            let mut p = s;
+            while p < e && self.t[p].is_whitespace() {
+                p += 1;
+            }
+            p as i64 - self.cur as i64
+        } else {
+            s as i64 - self.cur as i64
+        }
+    }
+    fn end_of_line_rel(&self) -> i64 {
+        (self.cur_line().1 - self.cur) as i64
+    }
+    fn last_non_blank_rel(&self) -> i64 {
+        let (s, e) = self.cur_line();
+        let mut end = e;
+        while end > s && self.t[end - 1].is_whitespace() {
+            end -= 1;
+        }
+        (end as i64 - 1).max(s as i64) - self.cur as i64
+    }
+}
+
+fn vi_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+/// Word tokens in `s`: (start, end) char-relative spans (prompt_toolkit's
+/// `_FIND_WORD_RE` / `_FIND_BIG_WORD_RE`).
+fn vi_tokens(s: &[char], big: bool) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < s.len() {
+        let c = s[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let class = |x: char| -> u8 {
+            if big {
+                0
+            } else if vi_word_char(x) {
+                1
+            } else {
+                2
+            }
+        };
+        let cl = class(c);
+        let start = i;
+        while i < s.len() && !s[i].is_whitespace() && class(s[i]) == cl {
+            i += 1;
+        }
+        out.push((start, i));
+    }
+    out
+}
+
+fn vi_find_next_word_beginning(doc: &ViDoc, count: usize, big: bool) -> Option<i64> {
+    let mut count = count as i64;
+    for (i, m) in vi_tokens(&doc.t[doc.cur..], big).iter().enumerate() {
+        if i == 0 && m.0 == 0 {
+            count += 1;
+        }
+        if i as i64 + 1 == count {
+            return Some(m.0 as i64);
+        }
+    }
+    None
+}
+
+fn vi_find_next_word_ending(doc: &ViDoc, count: usize, big: bool) -> Option<i64> {
+    if doc.cur >= doc.len() {
+        return None;
+    }
+    for (i, m) in vi_tokens(&doc.t[doc.cur + 1..], big).iter().enumerate() {
+        if i + 1 == count {
+            return Some(m.1 as i64 + 1);
+        }
+    }
+    None
+}
+
+fn vi_find_start_of_previous_word(doc: &ViDoc, count: usize, big: bool) -> Option<i64> {
+    let rev: Vec<char> = doc.t[..doc.cur].iter().rev().copied().collect();
+    for (i, m) in vi_tokens(&rev, big).iter().enumerate() {
+        if i + 1 == count {
+            return Some(-(m.1 as i64));
+        }
+    }
+    None
+}
+
+fn vi_find_previous_word_ending(doc: &ViDoc, count: usize, big: bool) -> Option<i64> {
+    let mut count = count as i64;
+    let mut text: Vec<char> = Vec::new();
+    if doc.cur < doc.len() {
+        text.push(doc.t[doc.cur]);
+    }
+    text.extend(doc.t[..doc.cur].iter().rev());
+    for (i, m) in vi_tokens(&text, big).iter().enumerate() {
+        if i == 0 && m.0 == 0 {
+            count += 1;
+        }
+        if i as i64 + 1 == count {
+            return Some(-(m.0 as i64) + 1);
+        }
+    }
+    None
+}
+
+/// `find_boundaries_of_current_word` relative (start, end) within the line.
+fn vi_word_boundaries(doc: &ViDoc, big: bool, trailing_ws: bool) -> (i64, i64) {
+    let (ls, le) = doc.cur_line();
+    let before: Vec<char> = doc.t[ls..doc.cur].iter().rev().copied().collect();
+    let bt = vi_tokens(&before, big);
+    let start_rel = if bt.first().map(|m| m.0) == Some(0) {
+        -(bt[0].1 as i64)
+    } else {
+        0
+    };
+    let after = &doc.t[doc.cur..le];
+    let at = vi_tokens(after, big);
+    let mut end_rel = if at.first().map(|m| m.0) == Some(0) {
+        at[0].1 as i64
+    } else {
+        0
+    };
+    if trailing_ws && end_rel > 0 {
+        let mut e = end_rel as usize;
+        while (e as usize) < after.len() && after[e].is_whitespace() {
+            e += 1;
+        }
+        end_rel = e as i64;
+    }
+    let mut start_rel = start_rel;
+    if !big
+        && start_rel != 0
+        && end_rel != 0
+        && doc.cur > 0
+        && doc.cur < doc.len()
+        && vi_word_char(doc.t[doc.cur - 1]) != vi_word_char(doc.t[doc.cur])
+    {
+        start_rel = 0;
+    }
+    (start_rel, end_rel)
+}
+
+fn vi_blank_line(doc: &ViDoc, row: usize) -> bool {
+    let (s, e) = doc.line_bounds(row);
+    doc.t[s..e].iter().all(|c| c.is_whitespace())
+}
+
+fn vi_find_prev_matching(doc: &ViDoc, count: usize) -> Option<i64> {
+    let row = doc.row_of(doc.cur);
+    let mut result: Option<i64> = None;
+    let mut count = count as i64;
+    for (idx, r) in (0..row).rev().enumerate() {
+        if vi_blank_line(doc, r) {
+            result = Some(-(1 + idx as i64));
+            count -= 1;
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    result
+}
+
+fn vi_find_next_matching(doc: &ViDoc, count: usize) -> Option<i64> {
+    let row = doc.row_of(doc.cur);
+    let mut result: Option<i64> = None;
+    let mut count = count as i64;
+    for (idx, r) in (row + 1..doc.line_count()).enumerate() {
+        if vi_blank_line(doc, r) {
+            result = Some(1 + idx as i64);
+            count -= 1;
+        }
+        if count == 0 {
+            break;
+        }
+    }
+    result
+}
+
+fn vi_start_of_paragraph(doc: &ViDoc, count: usize, before: bool) -> i64 {
+    match vi_find_prev_matching(doc, count) {
+        Some(line_index) => {
+            let add = if before { 0 } else { 1 };
+            // get_cursor_up_position(count=-line_index) + add, capped at 0.
+            let up = doc.up_rel((-line_index) as usize);
+            (up + add).min(0)
+        }
+        None => -(doc.cur as i64),
+    }
+}
+
+fn vi_end_of_paragraph(doc: &ViDoc, count: usize, after: bool) -> i64 {
+    match vi_find_next_matching(doc, count) {
+        Some(line_index) => {
+            let add = if after { 0 } else { 1 };
+            (doc.down_rel(line_index as usize) - add).max(0)
+        }
+        None => (doc.len() - doc.cur) as i64,
+    }
+}
+
+/// Enclosing bracket scan (prompt_toolkit `find_enclosing_bracket_right`
+/// returns a relative index; `left` likewise).
+fn vi_enclosing_right(doc: &ViDoc, left: char, right: char) -> Option<i64> {
+    if doc.cur < doc.len() && doc.t[doc.cur] == right {
+        return Some(0);
+    }
+    let mut stack = 1i64;
+    for i in doc.cur + 1..doc.len() {
+        if doc.t[i] == left {
+            stack += 1;
+        } else if doc.t[i] == right {
+            stack -= 1;
+        }
+        if stack == 0 {
+            return Some(i as i64 - doc.cur as i64);
+        }
+    }
+    None
+}
+
+fn vi_enclosing_left(doc: &ViDoc, left: char, right: char) -> Option<i64> {
+    if doc.cur < doc.len() && doc.t[doc.cur] == left {
+        return Some(0);
+    }
+    let mut stack = 1i64;
+    let mut i = doc.cur;
+    while i > 0 {
+        i -= 1;
+        if doc.t[i] == right {
+            stack += 1;
+        } else if doc.t[i] == left {
+            stack -= 1;
+        }
+        if stack == 0 {
+            return Some(i as i64 - doc.cur as i64);
+        }
+    }
+    None
+}
+
+fn vi_matching_bracket(doc: &ViDoc) -> i64 {
+    if doc.cur >= doc.len() {
+        return 0;
+    }
+    let c = doc.t[doc.cur];
+    for (a, b) in [('(', ')'), ('[', ']'), ('{', '}'), ('<', '>')] {
+        if c == a {
+            return vi_enclosing_right(doc, a, b).unwrap_or(0);
+        }
+        if c == b {
+            return vi_enclosing_left(doc, a, b).unwrap_or(0);
+        }
+    }
+    0
+}
+
+fn vi_find_in_line_forward(doc: &ViDoc, ch: char, count: usize) -> Option<i64> {
+    let (_, le) = doc.cur_line();
+    let mut seen = 0;
+    for i in doc.cur + 1..le.min(doc.len()) {
+        if doc.t[i] == ch {
+            seen += 1;
+            if seen == count {
+                return Some(i as i64 - doc.cur as i64);
+            }
+        }
+    }
+    None
+}
+
+fn vi_find_in_line_backward(doc: &ViDoc, ch: char, count: usize) -> Option<i64> {
+    let (ls, _) = doc.cur_line();
+    let mut seen = 0;
+    let mut i = doc.cur;
+    while i > ls {
+        i -= 1;
+        if doc.t[i] == ch {
+            seen += 1;
+            if seen == count {
+                return Some(i as i64 - doc.cur as i64);
+            }
+        }
+    }
+    None
+}
+
+fn vi_transform_text(kind: ViOp, text: &str) -> String {
+    match kind {
+        ViOp::Lower => text.to_lowercase(),
+        ViOp::Upper => text.to_uppercase(),
+        ViOp::SwapCase => text
+            .chars()
+            .map(|c| {
+                if c.is_lowercase() {
+                    c.to_uppercase().collect::<String>()
+                } else if c.is_uppercase() {
+                    c.to_lowercase().collect::<String>()
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect(),
+        ViOp::Rot13 => text
+            .chars()
+            .map(|c| match c {
+                'a'..='m' | 'A'..='M' => ((c as u8) + 13) as char,
+                'n'..='z' | 'N'..='Z' => ((c as u8) - 13) as char,
+                _ => c,
+            })
+            .collect(),
+        _ => text.to_string(),
+    }
+}
+
+/// The vi editing state over an [`InputBuffer`] (prompt_toolkit's
+/// `ViState` + `load_vi_bindings`, minus digraphs/macros/search, whose
+/// prompt_toolkit surfaces this TUI does not have; deviations are noted in
+/// `PARITY.md`). Cursor positions are character indices.
+#[derive(Clone, Debug)]
+pub struct ViState {
+    pub mode: ViMode,
+    pub clipboard: ClipboardData,
+    pub named_registers: HashMap<char, ClipboardData>,
+    last_find: Option<(char, bool)>,
+    selection: Option<(usize, SelectionKind)>,
+    operator: Option<ViOp>,
+    operator_count: Option<usize>,
+    count: Option<usize>,
+    register: Option<char>,
+    waiting_register: bool,
+    waiting_prefix: Option<char>,
+    waiting_find: Option<char>,
+    pending_g: bool,
+    pending_g_transform: Option<ViOp>,
+    pending_z: bool,
+    pending_macro: bool,
+    preferred_col: Option<usize>,
+    undo_stack: Vec<(String, usize)>,
+    just_undid: bool,
+}
+
+impl Default for ViState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViState {
+    pub fn new() -> Self {
+        Self {
+            mode: ViMode::Insert,
+            clipboard: ClipboardData { text: String::new(), kind: SelectionKind::Chars },
+            named_registers: HashMap::new(),
+            last_find: None,
+            selection: None,
+            operator: None,
+            operator_count: None,
+            count: None,
+            register: None,
+            waiting_register: false,
+            waiting_prefix: None,
+            waiting_find: None,
+            pending_g: false,
+            pending_g_transform: None,
+            pending_z: false,
+            pending_macro: false,
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            just_undid: false,
+        }
+    }
+
+    /// Upstream `set_vim`: back to insert mode, pending operator dropped.
+    pub fn reset_mode(&mut self) {
+        self.mode = ViMode::Insert;
+        self.clear_pending();
+        self.selection = None;
+    }
+
+    fn clear_pending(&mut self) {
+        self.operator = None;
+        self.operator_count = None;
+        self.count = None;
+        self.register = None;
+        self.waiting_register = false;
+        self.waiting_prefix = None;
+        self.waiting_find = None;
+        self.pending_g = false;
+        self.pending_g_transform = None;
+        self.pending_z = false;
+        self.pending_macro = false;
+    }
+
+    pub fn push_undo(&mut self, doc: (String, usize)) {
+        if self.undo_stack.last() != Some(&doc) {
+            self.undo_stack.push(doc);
+            if self.undo_stack.len() > 1000 {
+                self.undo_stack.remove(0);
+            }
+        }
+    }
+
+    pub fn clear_undo(&mut self) {
+        self.undo_stack.clear();
+    }
+
+    pub fn just_undid(&self) -> bool {
+        self.just_undid
+    }
+
+    fn total_count(&self) -> usize {
+        match (self.operator_count, self.count) {
+            (Some(a), Some(b)) => a.saturating_mul(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => 1,
+        }
+    }
+
+    fn count_given(&self) -> bool {
+        self.operator_count.is_some() || self.count.is_some()
+    }
+
+    fn append_digit(&mut self, d: usize) {
+        let cur = self.count.unwrap_or(0);
+        self.count = Some(cur.saturating_mul(10).saturating_add(d).min(1_000_000));
+    }
+
+    fn set_clipboard(&mut self, data: ClipboardData) {
+        // prompt_toolkit only stores a register/clipboard when text was cut.
+        match self.register.take() {
+            Some(name) if data.text.is_empty() == false => {
+                self.named_registers.insert(name, data);
+            }
+            Some(_) => {}
+            None => {
+                if !data.text.is_empty() {
+                    self.clipboard = data;
+                }
+            }
+        }
+    }
+
+    /// Apply one key. Returns `Fallthrough` for keys the TUI's emacs-style
+    /// bindings own in this mode (FreeHand's own key bindings stay bound
+    /// in every vi mode upstream, e.g. Ctrl-F, Ctrl-V, Ctrl-O).
+    pub fn apply_key(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        self.just_undid = false;
+        let outcome = self.apply_inner(buf, key);
+        if outcome == ViOutcome::Consumed {
+            // prompt_toolkit `_fix_vi_cursor_position`: in navigation the
+            // cursor never sits after the last char of a line.
+            if self.mode == ViMode::Navigation
+                && self.selection.is_none()
+                && self.operator.is_none()
+            {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let (ls, le) = doc.cur_line();
+                if buf.cursor >= le && le > ls {
+                    buf.cursor -= 1;
+                }
+            }
+            let vertical = matches!(
+                key,
+                ViKey::Up | ViKey::Down | ViKey::Char('j' | 'k' | '+' | '-')
+            );
+            if !vertical {
+                self.preferred_col = None;
+            }
+        }
+        outcome
+    }
+
+    fn apply_inner(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        match self.mode {
+            ViMode::Insert => match key {
+                ViKey::Esc | ViKey::Insert => {
+                    if key == ViKey::Esc {
+                        let chars: Vec<char> = buf.text.chars().collect();
+                        let doc = ViDoc { t: &chars, cur: buf.cursor };
+                        if doc.col_of(buf.cursor) > 0 {
+                            buf.cursor -= 1;
+                        }
+                    }
+                    self.mode = ViMode::Navigation;
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+                ViKey::CtrlChar('t') => {
+                    // prompt_toolkit insert-mode Ctrl-T indents the line.
+                    let chars: Vec<char> = buf.text.chars().collect();
+                    let doc = ViDoc { t: &chars, cur: buf.cursor };
+                    let (ls, _) = doc.cur_line();
+                    Self::restore_range(buf, ls, ls, "    ", ls + 4);
+                    ViOutcome::Consumed
+                }
+                _ => ViOutcome::Fallthrough,
+            },
+            ViMode::Replace => match key {
+                ViKey::Esc => {
+                    let chars: Vec<char> = buf.text.chars().collect();
+                    let doc = ViDoc { t: &chars, cur: buf.cursor };
+                    if doc.col_of(buf.cursor) > 0 {
+                        buf.cursor -= 1;
+                    }
+                    self.mode = ViMode::Navigation;
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+                ViKey::Insert => {
+                    self.mode = ViMode::Navigation;
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+                ViKey::Char(c) => {
+                    let mut b = [0u8; 4];
+                    buf.insert_text_overwrite(c.encode_utf8(&mut b), true);
+                    ViOutcome::Consumed
+                }
+                _ => ViOutcome::Fallthrough,
+            },
+            ViMode::ReplaceSingle => match key {
+                ViKey::Esc | ViKey::Insert => {
+                    self.mode = ViMode::Navigation;
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+                ViKey::Char(c) => {
+                    let mut b = [0u8; 4];
+                    buf.insert_text_overwrite(c.encode_utf8(&mut b), true);
+                    buf.cursor = buf.cursor.saturating_sub(1);
+                    self.mode = ViMode::Navigation;
+                    ViOutcome::Consumed
+                }
+                _ => ViOutcome::Fallthrough,
+            },
+            ViMode::Navigation => self.apply_navigation(buf, key),
+        }
+    }
+
+    /// Splice `[start, end)` of the buffer for `[replacement]`, cursor set.
+    fn restore_range(buf: &mut InputBuffer, start: usize, end: usize, replacement: &str, cursor: usize) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let mut out: String = chars[..start.min(chars.len())].iter().collect();
+        out.push_str(replacement);
+        out.push_str(&chars[end.min(chars.len())..].iter().collect::<String>());
+        buf.restore_document(&out, cursor);
+    }
+
+    fn cursor_to(&self, buf: &mut InputBuffer, pos: i64) {
+        let n = buf.len_chars();
+        buf.cursor = pos.clamp(0, n.max(0) as i64) as usize;
+    }
+
+    fn apply_navigation(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        // A register name follows `"` (prompt_toolkit `'"', Keys.Any, op`).
+        if self.waiting_register {
+            self.waiting_register = false;
+            if let ViKey::Char(c) = key {
+                if c.is_ascii_lowercase() || c.is_ascii_digit() {
+                    self.register = Some(c);
+                }
+                self.preferred_col = None;
+                return ViOutcome::Consumed;
+            }
+            self.register = None;
+            // Not a char: cancellation, then process the key normally.
+        }
+        // `z` screen commands and macro recording are display / not
+        // ported surfaces; the keys are consumed like prompt_toolkit's.
+        if self.pending_z || self.pending_macro {
+            self.pending_z = false;
+            self.pending_macro = false;
+            self.preferred_col = None;
+            return ViOutcome::Consumed;
+        }
+        if key == ViKey::Esc {
+            if self.selection.is_some()
+                || self.operator.is_some()
+                || self.pending_g
+                || self.pending_g_transform.is_some()
+                || self.waiting_find.is_some()
+                || self.waiting_prefix.is_some()
+            {
+                self.selection = None;
+                self.clear_pending();
+                self.preferred_col = None;
+                return ViOutcome::Consumed;
+            }
+            // Nothing pending: FreeHand's Esc (stop / Esc-Esc) owns it.
+            self.count = None;
+            self.register = None;
+            return ViOutcome::Fallthrough;
+        }
+        // g-transform third key: `guu` linewise, else `gu<motion>`.
+        if let Some(kind) = self.pending_g_transform.take() {
+            let same = match (kind, key) {
+                (ViOp::Lower, ViKey::Char('u'))
+                | (ViOp::Upper, ViKey::Char('U'))
+                | (ViOp::SwapCase, ViKey::Char('~')) => true,
+                _ => false,
+            };
+            if same {
+                self.transform_current_line(buf, kind);
+                self.clear_pending();
+                self.preferred_col = None;
+                return ViOutcome::Consumed;
+            }
+            if self.selection.is_some() {
+                // `gu` on a selection transforms it immediately.
+                self.transform_selection(buf, kind);
+                self.selection = None;
+                self.clear_pending();
+                self.preferred_col = None;
+                return ViOutcome::Consumed;
+            }
+            self.operator = Some(kind);
+            self.operator_count = self.count.take();
+            // Fall through and process this key as motion/operator input.
+            return self.apply_navigation_continue(buf, key);
+        }
+        if self.pending_g {
+            return self.apply_pending_g(buf, key);
+        }
+        self.apply_navigation_continue(buf, key)
+    }
+
+    fn apply_navigation_continue(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        // Waiting for a find character (`f`/`F`/`t`/`T`).
+        if let Some(find_kind) = self.waiting_find.take() {
+            return match key {
+                ViKey::Char(c) => {
+                    let total = self.total_count();
+                    let obj = self.find_object(buf, find_kind, c, total);
+                    self.last_find = Some((c, find_kind == 'F' || find_kind == 'T'));
+                    self.execute_motion_or_operator(buf, obj);
+                    self.count = None;
+                    ViOutcome::Consumed
+                }
+                _ => {
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+            };
+        }
+        // Waiting for an inner/outer text object (`iw`, `a"`, ...).
+        if let Some(prefix) = self.waiting_prefix {
+            match key {
+                ViKey::Char(c) if c.is_ascii_digit() && c != '0' => {
+                    self.append_digit((c as usize) - ('0' as usize));
+                    return ViOutcome::Consumed;
+                }
+                ViKey::Char('0') if self.count.is_some() => {
+                    self.append_digit(0);
+                    return ViOutcome::Consumed;
+                }
+                ViKey::Char(c) => {
+                    self.waiting_prefix = None;
+                    let total = self.total_count();
+                    match self.text_object(buf, prefix, c, total) {
+                        Some(obj) => {
+                            if self.selection.is_some() && self.operator.is_none() {
+                                self.selection_motion_range(buf, obj);
+                            } else {
+                                self.execute_motion_or_operator(buf, obj);
+                            }
+                        }
+                        None => self.clear_pending(),
+                    }
+                    self.count = None;
+                    self.preferred_col = None;
+                    return ViOutcome::Consumed;
+                }
+                _ => {
+                    self.clear_pending();
+                    return ViOutcome::Consumed;
+                }
+            }
+        }
+        // Counts: 1-9 always, 0 only once a count has started.
+        if let ViKey::Char(c) = key {
+            if ('1'..='9').contains(&c) {
+                self.append_digit(((c as u8) - b'0') as usize);
+                return ViOutcome::Consumed;
+            }
+            if c == '0' && self.count.is_some() {
+                self.append_digit(0);
+                return ViOutcome::Consumed;
+            }
+        }
+        // Ctrl-N / Ctrl-P: auto_down / auto_up in navigation (not while an
+        // operator waits or a selection is active).
+        if let ViKey::CtrlChar(c) = key {
+            if (c == 'n' || c == 'p')
+                && self.operator.is_none()
+                && self.selection.is_none()
+            {
+                let total = self.total_count();
+                self.count = None;
+                return if c == 'n' {
+                    self.auto_down(buf, total, false)
+                } else {
+                    self.auto_up(buf, total, false)
+                };
+            }
+            return ViOutcome::Fallthrough;
+        }
+        match key {
+            ViKey::Char('0') => {
+                // Hard start of line as a motion (no count started).
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let obj = TextObj::new(doc.start_of_line_rel(false));
+                self.execute_motion_or_operator(buf, obj);
+                ViOutcome::Consumed
+            }
+            ViKey::Char('"') if self.operator.is_none() => {
+                self.waiting_register = true;
+                ViOutcome::Consumed
+            }
+            ViKey::Up if self.operator.is_none() && self.selection.is_none() => {
+                let total = self.total_count();
+                self.count = None;
+                self.auto_up(buf, total, false)
+            }
+            ViKey::Down if self.operator.is_none() && self.selection.is_none() => {
+                let total = self.total_count();
+                self.count = None;
+                self.auto_down(buf, total, false)
+            }
+            ViKey::Enter | ViKey::Home | ViKey::End => ViOutcome::Fallthrough,
+            ViKey::Insert => {
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+                ViOutcome::Consumed
+            }
+            ViKey::Delete if self.operator.is_none() && self.selection.is_none() => {
+                // Unbound in navigation upstream.
+                ViOutcome::Consumed
+            }
+            _ => {
+                if self.selection.is_some() && self.operator.is_none() {
+                    self.selection_key(buf, key)
+                } else if self.operator.is_some() {
+                    self.operator_key(buf, key)
+                } else {
+                    self.navigation_key(buf, key)
+                }
+            }
+        }
+    }
+
+    fn auto_up(&mut self, buf: &mut InputBuffer, count: usize, to_start: bool) -> ViOutcome {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        if doc.row_of(buf.cursor) > 0 {
+            self.move_vertical(buf, count, true);
+            ViOutcome::Consumed
+        } else {
+            ViOutcome::HistoryUp { count, to_start }
+        }
+    }
+
+    fn auto_down(&mut self, buf: &mut InputBuffer, count: usize, to_start: bool) -> ViOutcome {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        if doc.row_of(buf.cursor) < doc.line_count() - 1 {
+            self.move_vertical(buf, count, false);
+            ViOutcome::Consumed
+        } else {
+            ViOutcome::HistoryDown { count, to_start }
+        }
+    }
+
+    fn move_vertical(&mut self, buf: &mut InputBuffer, count: usize, up: bool) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let row = doc.row_of(buf.cursor);
+        let col = self.preferred_col.unwrap_or_else(|| doc.col_of(buf.cursor));
+        if self.preferred_col.is_none() {
+            self.preferred_col = Some(doc.col_of(buf.cursor));
+        }
+        let target = if up {
+            row.saturating_sub(count)
+        } else {
+            (row + count).min(doc.line_count() - 1)
+        };
+        buf.cursor = doc.translate(target, col);
+    }
+
+    /// A plain-text-object motion (`f`/`F`/`t`/`T`).
+    fn find_object(&self, buf: &InputBuffer, kind: char, ch: char, count: usize) -> TextObj {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        match kind {
+            'f' => match vi_find_in_line_forward(&doc, ch, count) {
+                Some(m) => TextObj::incl(m),
+                None => TextObj::new(0),
+            },
+            't' => match vi_find_in_line_forward(&doc, ch, count) {
+                Some(m) => TextObj::incl(m - 1),
+                None => TextObj::new(0),
+            },
+            'F' => match vi_find_in_line_backward(&doc, ch, count) {
+                Some(m) => TextObj::new(m),
+                None => TextObj::new(0),
+            },
+            'T' => match vi_find_in_line_backward(&doc, ch, count) {
+                Some(m) => TextObj::new(m + 1),
+                None => TextObj::new(0),
+            },
+            _ => TextObj::new(0),
+        }
+    }
+
+    fn repeat_find_object(&self, buf: &InputBuffer, reverse: bool, count: usize) -> TextObj {
+        let Some((ch, backwards)) = self.last_find else {
+            return TextObj::new(0);
+        };
+        let backwards = backwards ^ reverse;
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        if backwards {
+            match vi_find_in_line_backward(&doc, ch, count) {
+                Some(m) => TextObj::new(m),
+                None => TextObj::new(0),
+            }
+        } else {
+            match vi_find_in_line_forward(&doc, ch, count) {
+                Some(m) => TextObj::incl(m),
+                None => TextObj::new(0),
+            }
+        }
+    }
+
+    /// Inner/outer text objects (`iw`, `a"`, `di(`, ...).
+    fn text_object(&self, buf: &InputBuffer, prefix: char, c: char, count: usize) -> Option<TextObj> {
+        let inner = prefix == 'i';
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        match c {
+            'w' => {
+                let (s, e) = vi_word_boundaries(&doc, false, !inner);
+                Some(TextObj::range(s, e))
+            }
+            'W' => {
+                let (s, e) = vi_word_boundaries(&doc, true, !inner);
+                Some(TextObj::range(s, e))
+            }
+            'p' if !inner => Some(TextObj::range(
+                vi_start_of_paragraph(&doc, 1, false),
+                vi_end_of_paragraph(&doc, count, false),
+            )),
+            '"' | '\'' | '`' => {
+                let start = vi_find_backwards_char(&doc, c, count);
+                let end = vi_find_forward_char(&doc, c, count);
+                match (start, end) {
+                    (Some(s), Some(e)) => {
+                        let off = if inner { 0 } else { 1 };
+                        Some(TextObj::range(s + 1 - off, e + off))
+                    }
+                    _ => Some(TextObj::range(0, 0)),
+                }
+            }
+            '[' | '<' | '{' | '(' | ']' | '>' | '}' | ')' => {
+                let (l, r) = match c {
+                    '[' | ']' => ('[', ']'),
+                    '<' | '>' => ('<', '>'),
+                    '{' | '}' => ('{', '}'),
+                    _ => ('(', ')'),
+                };
+                let start = vi_enclosing_left(&doc, l, r);
+                let end = vi_enclosing_right(&doc, l, r);
+                match (start, end) {
+                    (Some(s), Some(e)) => {
+                        let off = if inner { 0 } else { 1 };
+                        Some(TextObj::range(s + 1 - off, e + off))
+                    }
+                    _ => Some(TextObj::range(0, 0)),
+                }
+            }
+            'b' => self.text_object(buf, prefix, '(', count),
+            'B' => self.text_object(buf, prefix, '{', count),
+            _ => None,
+        }
+    }
+
+    /// Single-char motions as text objects; `None` when `c` is no motion.
+    fn motion_object(&self, buf: &InputBuffer, c: char, count: usize) -> Option<TextObj> {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        Some(match c {
+            'h' => TextObj::new(doc.left_rel(count)),
+            'l' | ' ' => TextObj::new(doc.right_rel(count)),
+            'j' => TextObj::linewise(doc.down_rel(count)),
+            'k' => TextObj::linewise(doc.up_rel(count)),
+            '$' => TextObj::new(doc.end_of_line_rel()),
+            '^' => TextObj::new(doc.start_of_line_rel(true)),
+            'w' => TextObj::new(
+                vi_find_next_word_beginning(&doc, count, false)
+                    .unwrap_or((doc.len() - doc.cur) as i64),
+            ),
+            'W' => TextObj::new(
+                vi_find_next_word_beginning(&doc, count, true)
+                    .unwrap_or((doc.len() - doc.cur) as i64),
+            ),
+            'e' => {
+                let end = vi_find_next_word_ending(&doc, count, false).unwrap_or(0);
+                TextObj::incl(end - 1)
+            }
+            'E' => {
+                let end = vi_find_next_word_ending(&doc, count, true).unwrap_or(0);
+                TextObj::incl(end - 1)
+            }
+            'b' => TextObj::new(vi_find_start_of_previous_word(&doc, count, false).unwrap_or(0)),
+            'B' => TextObj::new(vi_find_start_of_previous_word(&doc, count, true).unwrap_or(0)),
+            '%' => {
+                if self.count_given() && self.operator.is_some() {
+                    // With an operator prompt_toolkit's `%` with arg walks
+                    // to that percentage line (move-only uses history).
+                    let _ = count;
+                    TextObj::new(0)
+                } else {
+                    TextObj::incl(vi_matching_bracket(&doc))
+                }
+            }
+            '{' => TextObj::new(vi_start_of_paragraph(&doc, count, true)),
+            '}' => TextObj::new(vi_end_of_paragraph(&doc, count, true)),
+            '|' => {
+                let target_col = count.saturating_sub(1);
+                let cur_col = doc.col_of(doc.cur) as i64;
+                TextObj::new(target_col as i64 - cur_col)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Run a text object against the pending operator, or move with it.
+    fn execute_motion_or_operator(&mut self, buf: &mut InputBuffer, obj: TextObj) {
+        if let Some(op) = self.operator {
+            self.apply_operator(buf, op, obj);
+            self.clear_pending();
+        } else if self.selection.is_some() {
+            self.selection_motion(buf, obj);
+        } else {
+            let target = buf.cursor as i64 + obj.start;
+            self.cursor_to(buf, target);
+        }
+    }
+
+    fn selection_motion(&mut self, buf: &mut InputBuffer, obj: TextObj) {
+        let target = buf.cursor as i64 + obj.start;
+        self.cursor_to(buf, target);
+    }
+
+    fn selection_motion_range(&mut self, buf: &mut InputBuffer, obj: TextObj) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let (s, e) = obj.operator_range(&doc);
+        let kind = if obj.kind == ObjKind::Linewise {
+            SelectionKind::Lines
+        } else {
+            SelectionKind::Chars
+        };
+        self.selection = Some((s, kind));
+        buf.cursor = (e.saturating_sub(1)).max(s).min(buf.len_chars());
+    }
+
+    fn selection_range(&self, buf: &InputBuffer) -> (usize, usize, SelectionKind) {
+        let (anchor, kind) = self.selection.unwrap_or((buf.cursor, SelectionKind::Chars));
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        match kind {
+            SelectionKind::Chars => {
+                let s = anchor.min(buf.cursor);
+                let e = (anchor.max(buf.cursor) + 1).min(doc.len());
+                (s, e.max(s), kind)
+            }
+            SelectionKind::Lines => {
+                let r1 = doc.row_of(anchor.min(buf.cursor));
+                let r2 = doc.row_of(anchor.max(buf.cursor));
+                (doc.line_start(r1), doc.line_end(r2), kind)
+            }
+        }
+    }
+
+    fn apply_operator(&mut self, buf: &mut InputBuffer, op: ViOp, obj: TextObj) {
+        match op {
+            ViOp::Indent | ViOp::Unindent => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let (s, e) = obj.operator_range(&doc);
+                let from_row = doc.row_of(s);
+                let to_row = doc.row_of(e);
+                let count = self.total_count();
+                if op == ViOp::Indent {
+                    self.indent_lines(buf, from_row, to_row, count);
+                } else {
+                    self.unindent_lines(buf, from_row, to_row, count);
+                }
+            }
+            ViOp::Lower | ViOp::Upper | ViOp::SwapCase | ViOp::Rot13 => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let (s, e) = obj.operator_range(&doc);
+                if s < e {
+                    let text: String = chars[s..e].iter().collect();
+                    let transformed = vi_transform_text(op, &text);
+                    let delta = if obj.end != 0 { obj.end } else { obj.start };
+                    let new_cursor = (buf.cursor as i64 + delta).clamp(0, i64::MAX) as usize;
+                    Self::restore_range(buf, s, e, &transformed, new_cursor);
+                }
+            }
+            _ => {
+                // Delete / Change / Yank over the operator range.
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let (s, e) = obj.operator_range(&doc);
+                self.cut_range(buf, s, e, obj.kind == ObjKind::Linewise, op);
+            }
+        }
+    }
+
+    /// Cut (or yank) `[s, e)` — upstream's `TextObject.cut` through
+    /// `InputBuffer.copy_selection`, which widens ranges cutting a token.
+    /// `e` for linewise is the end of the last line (no newline).
+    fn cut_range(&mut self, buf: &mut InputBuffer, s: usize, e: usize, linewise: bool, op: ViOp) {
+        let yank_only = op == ViOp::Yank;
+        if linewise {
+            let chars: Vec<char> = buf.text.chars().collect();
+            let text: String = chars[s..e.min(chars.len())].iter().collect();
+            let data = ClipboardData { text, kind: SelectionKind::Lines };
+            self.set_clipboard(data);
+            if !yank_only {
+                let n = chars.len();
+                let mut cs = s;
+                let mut ce = e.min(n);
+                if ce < n && chars[ce] == '\n' {
+                    ce += 1;
+                } else if ce >= n && cs > 0 && chars[cs - 1] == '\n' {
+                    cs -= 1;
+                }
+                let mut out: String = chars[..cs].iter().collect();
+                out.push_str(&chars[ce..].iter().collect::<String>());
+                buf.restore_document(&out, buf.cursor.min(out.chars().count()));
+                buf.cursor = cs;
+            }
+        } else {
+            let data = buf.copy_selection(&[(s, e)], SelectionKind::Chars, !yank_only);
+            self.set_clipboard(data);
+        }
+        if op == ViOp::Change {
+            self.mode = ViMode::Insert;
+        }
+        self.selection = None;
+    }
+
+    fn indent_lines(&mut self, buf: &mut InputBuffer, from_row: usize, to_row: usize, count: usize) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let pad = "    ".repeat(count.max(1));
+        let cur_row = doc.row_of(buf.cursor);
+        let mut out = String::new();
+        for row in 0..doc.line_count() {
+            let (s, e) = doc.line_bounds(row);
+            if (from_row..=to_row).contains(&row) {
+                out.push_str(&pad);
+            }
+            out.push_str(&chars[s..e].iter().collect::<String>());
+            if e < chars.len() {
+                out.push('\n');
+            }
+        }
+        let new_cursor = if (from_row..=to_row).contains(&cur_row) {
+            buf.cursor + pad.chars().count()
+        } else {
+            buf.cursor
+        };
+        buf.restore_document(&out, new_cursor);
+    }
+
+    fn unindent_lines(&mut self, buf: &mut InputBuffer, from_row: usize, to_row: usize, count: usize) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let pad: Vec<char> = "    ".repeat(count.max(1)).chars().collect();
+        let cur_row = doc.row_of(buf.cursor);
+        let mut removed_on_cursor = 0usize;
+        let mut out = String::new();
+        for row in 0..doc.line_count() {
+            let (s, e) = doc.line_bounds(row);
+            let line = &chars[s..e];
+            if (from_row..=to_row).contains(&row) {
+                let strip = if line.len() >= pad.len() && line[..pad.len()] == pad[..] {
+                    pad.len()
+                } else {
+                    line.iter().take_while(|c| c.is_whitespace()).count()
+                };
+                if row == cur_row {
+                    removed_on_cursor = strip;
+                }
+                out.push_str(&line[strip..].iter().collect::<String>());
+            } else {
+                out.push_str(&line.iter().collect::<String>());
+            }
+            if e < chars.len() {
+                out.push('\n');
+            }
+        }
+        let line_start = doc.line_start(cur_row);
+        let new_cursor = if (from_row..=to_row).contains(&cur_row) {
+            buf.cursor.saturating_sub(removed_on_cursor).max(line_start)
+        } else {
+            buf.cursor
+        };
+        buf.restore_document(&out, new_cursor);
+    }
+
+    fn transform_current_line(&mut self, buf: &mut InputBuffer, kind: ViOp) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let (s, e) = doc.cur_line();
+        let text: String = chars[s..e].iter().collect();
+        let transformed = vi_transform_text(kind, &text);
+        Self::restore_range(buf, s, e, &transformed, buf.cursor);
+    }
+
+    fn transform_selection(&mut self, buf: &mut InputBuffer, kind: ViOp) {
+        let (s, e, _) = self.selection_range(buf);
+        if s < e {
+            let chars: Vec<char> = buf.text.chars().collect();
+            let text: String = chars[s..e.min(chars.len())].iter().collect();
+            let transformed = vi_transform_text(kind, &text);
+            Self::restore_range(buf, s, e, &transformed, s);
+        }
+    }
+
+    fn delete_current_lines(&mut self, buf: &mut InputBuffer, count: usize) {
+        // prompt_toolkit `_delete_line` (dd).
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let row = doc.row_of(buf.cursor);
+        let lc = doc.line_count();
+        let lines: Vec<String> = (0..lc)
+            .map(|r| {
+                let (s, e) = doc.line_bounds(r);
+                chars[s..e].iter().collect()
+            })
+            .collect();
+        let before_lines = &lines[..row];
+        let deleted = &lines[row..(row + count).min(lc)];
+        let after_lines = &lines[(row + count).min(lc)..];
+        let mut before = before_lines.join("\n");
+        let after = after_lines.join("\n");
+        if !before.is_empty() && !after.is_empty() {
+            before.push('\n');
+        }
+        let new_text = format!("{before}{after}");
+        let new_cursor = new_text.chars().count() - after.trim_start_matches(' ').chars().count();
+        let deleted_text = deleted.join("\n");
+        buf.restore_document(&new_text, new_cursor);
+        self.set_clipboard(ClipboardData { text: deleted_text, kind: SelectionKind::Lines });
+    }
+
+    fn yank_lines(&mut self, buf: &InputBuffer, count: usize) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let row = doc.row_of(buf.cursor);
+        let lc = doc.line_count();
+        let text = (row..(row + count).min(lc))
+            .map(|r| {
+                let (s, e) = doc.line_bounds(r);
+                chars[s..e].iter().collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let data = ClipboardData { text, kind: SelectionKind::Lines };
+        self.set_clipboard(data);
+    }
+
+    fn change_current_line(&mut self, buf: &mut InputBuffer) {
+        // prompt_toolkit `_change_current_line` (cc / S; arg unimplemented
+        // upstream).
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let (ls, le) = doc.cur_line();
+        let line: String = chars[ls..le].iter().collect();
+        self.set_clipboard(ClipboardData { text: line, kind: SelectionKind::Lines });
+        buf.cursor = (buf.cursor as i64 + doc.start_of_line_rel(true)).max(0) as usize;
+        let n = buf.cursor;
+        buf.delete(le - n);
+        self.mode = ViMode::Insert;
+    }
+
+    fn join_lines(&mut self, buf: &mut InputBuffer, count: usize, separator: &str) {
+        for _ in 0..count {
+            let chars: Vec<char> = buf.text.chars().collect();
+            let doc = ViDoc { t: &chars, cur: buf.cursor };
+            let row = doc.row_of(buf.cursor);
+            if row >= doc.line_count() - 1 {
+                break;
+            }
+            let (_, le) = doc.cur_line();
+            // Join: drop the newline, then lstrip(' ') the next line.
+            let mut after: String = chars[le + 1..].iter().collect();
+            let stripped: String = after.chars().skip_while(|&c| c == ' ').collect();
+            after = stripped;
+            let mut out: String = chars[..le].iter().collect();
+            out.push_str(separator);
+            out.push_str(&after);
+            let cursor = buf.cursor;
+            buf.restore_document(&out, cursor);
+        }
+    }
+
+    fn apply_pending_g(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        self.pending_g = false;
+        let ViKey::Char(c) = key else {
+            self.clear_pending();
+            return ViOutcome::Consumed;
+        };
+        let total = self.total_count();
+        let in_selection = self.selection.is_some() && self.operator.is_none();
+        match c {
+            'g' => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let obj = if self.count_given() || self.operator.is_some() {
+                    let row = total.saturating_sub(1).min(doc.line_count() - 1);
+                    TextObj::linewise(doc.translate(row, 0) as i64 - buf.cursor as i64)
+                } else {
+                    TextObj::linewise(-(buf.cursor as i64))
+                };
+                self.execute_motion_or_operator(buf, obj);
+            }
+            'e' => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let prev_end = vi_find_previous_word_ending(&doc, total, false).unwrap_or(0);
+                self.execute_motion_or_operator(buf, TextObj::incl(prev_end - 1));
+            }
+            'E' => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let prev_end = vi_find_previous_word_ending(&doc, total, true).unwrap_or(0);
+                self.execute_motion_or_operator(buf, TextObj::incl(prev_end - 1));
+            }
+            '_' => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.execute_motion_or_operator(buf, TextObj::incl(doc.last_non_blank_rel()));
+            }
+            'm' => {
+                // prompt_toolkit needs the window width; no-op here.
+                self.execute_motion_or_operator(buf, TextObj::new(0));
+            }
+            'J' if self.operator.is_none() => {
+                if in_selection {
+                    self.join_selected_lines(buf);
+                } else {
+                    self.join_lines(buf, total, "");
+                }
+            }
+            'u' | 'U' | '~' | '?' if self.operator.is_none() => {
+                let kind = match c {
+                    'u' => ViOp::Lower,
+                    'U' => ViOp::Upper,
+                    '~' => ViOp::SwapCase,
+                    _ => ViOp::Rot13,
+                };
+                self.pending_g_transform = Some(kind);
+                return ViOutcome::Consumed;
+            }
+            _ => {
+                self.clear_pending();
+                self.preferred_col = None;
+                return ViOutcome::Consumed;
+            }
+        }
+        self.count = None;
+        self.preferred_col = None;
+        ViOutcome::Consumed
+    }
+
+    fn join_selected_lines(&mut self, buf: &mut InputBuffer) {
+        let (s, e, _) = self.selection_range(buf);
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let r1 = doc.row_of(s);
+        let r2 = doc.row_of(e.saturating_sub(1).max(s));
+        let lines: Vec<String> = (r1..=r2)
+            .map(|r| {
+                let (ls, le) = doc.line_bounds(r);
+                chars[ls..le].iter().collect()
+            })
+            .collect();
+        let joined = lines.join(" ");
+        let (_, le) = doc.line_bounds(r2);
+        Self::restore_range(buf, doc.line_start(r1), le, &joined, doc.line_start(r1));
+        self.selection = None;
+    }
+
+    /// Keys with an operator pending (waiting for its text object).
+    fn operator_key(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        let total = self.total_count();
+        let op = self.operator.unwrap();
+        let op_char = match op {
+            ViOp::Delete => 'd',
+            ViOp::Change => 'c',
+            ViOp::Yank => 'y',
+            ViOp::Indent => '>',
+            ViOp::Unindent => '<',
+            _ => '\0',
+        };
+        match key {
+            ViKey::Char(c) if c == op_char && total >= 1 && !matches!(op, ViOp::Indent | ViOp::Unindent) => {
+                // dd / cc / yy.
+                match op {
+                    ViOp::Delete => self.delete_current_lines(buf, total),
+                    ViOp::Change => self.change_current_lines_count(buf, total),
+                    ViOp::Yank => self.yank_lines(buf, total),
+                    _ => {}
+                }
+                self.clear_pending();
+                ViOutcome::Consumed
+            }
+            ViKey::Char(c) if c == op_char && matches!(op, ViOp::Indent | ViOp::Unindent) => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let row = doc.row_of(buf.cursor);
+                if op == ViOp::Indent {
+                    self.indent_lines(buf, row, (row + total - 1).min(doc.line_count() - 1), 1);
+                } else {
+                    self.unindent_lines(buf, row, (row + total - 1).min(doc.line_count() - 1), 1);
+                }
+                self.clear_pending();
+                ViOutcome::Consumed
+            }
+            ViKey::Char('i') | ViKey::Char('a') => {
+                if let ViKey::Char(p) = key {
+                    self.waiting_prefix = Some(p);
+                }
+                ViOutcome::Consumed
+            }
+            ViKey::Char('g') => {
+                self.pending_g = true;
+                ViOutcome::Consumed
+            }
+            ViKey::Char(c @ ('f' | 'F' | 't' | 'T')) => {
+                self.waiting_find = Some(c);
+                ViOutcome::Consumed
+            }
+            ViKey::Char('j') => {
+                self.apply_operator_motion(buf, 'j', total);
+                ViOutcome::Consumed
+            }
+            ViKey::Char('k') => {
+                self.apply_operator_motion(buf, 'k', total);
+                ViOutcome::Consumed
+            }
+            ViKey::Char(';') => {
+                let obj = self.repeat_find_object(buf, false, total);
+                self.execute_motion_or_operator(buf, obj);
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char(',') => {
+                let obj = self.repeat_find_object(buf, true, total);
+                self.execute_motion_or_operator(buf, obj);
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char('H') => {
+                self.execute_motion_or_operator(buf, TextObj::linewise(-(buf.cursor as i64)));
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char('L') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let start = doc.translate(doc.line_count() - 1, 0);
+                self.execute_motion_or_operator(buf, TextObj::linewise(start as i64 - buf.cursor as i64));
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char('M') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let start = doc.translate(doc.line_count() / 2, 0);
+                self.execute_motion_or_operator(buf, TextObj::linewise(start as i64 - buf.cursor as i64));
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char('G') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let start = doc.translate(doc.line_count() - 1, 0);
+                self.execute_motion_or_operator(buf, TextObj::linewise(start as i64 - buf.cursor as i64));
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Char(c) => match self.motion_object(buf, c, total) {
+                Some(obj) => {
+                    self.execute_motion_or_operator(buf, obj);
+                    self.count = None;
+                    ViOutcome::Consumed
+                }
+                None => {
+                    self.clear_pending();
+                    ViOutcome::Consumed
+                }
+            },
+            ViKey::Left => {
+                let obj = self.motion_object(buf, 'h', total).unwrap_or(TextObj::new(0));
+                self.execute_motion_or_operator(buf, obj);
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Right => {
+                let obj = self.motion_object(buf, 'l', total).unwrap_or(TextObj::new(0));
+                self.execute_motion_or_operator(buf, obj);
+                self.count = None;
+                ViOutcome::Consumed
+            }
+            ViKey::Up => {
+                self.apply_operator_motion(buf, 'k', total);
+                ViOutcome::Consumed
+            }
+            ViKey::Down => {
+                self.apply_operator_motion(buf, 'j', total);
+                ViOutcome::Consumed
+            }
+            _ => {
+                self.clear_pending();
+                ViOutcome::Consumed
+            }
+        }
+    }
+
+    fn apply_operator_motion(&mut self, buf: &mut InputBuffer, c: char, total: usize) {
+        if let Some(obj) = self.motion_object(buf, c, total) {
+            self.execute_motion_or_operator(buf, obj);
+        }
+        self.count = None;
+    }
+
+    fn change_current_lines_count(&mut self, buf: &mut InputBuffer, _total: usize) {
+        // prompt_toolkit's cc ignores its arg (TODO upstream).
+        self.change_current_line(buf);
+    }
+
+    /// Keys in plain navigation (no operator, no selection).
+    fn navigation_key(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        let total = self.total_count();
+        match key {
+            ViKey::Char('i') => {
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('a') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                buf.cursor = (buf.cursor as i64 + doc.right_rel(1)).max(0) as usize;
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('A') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                buf.cursor = (buf.cursor as i64 + doc.end_of_line_rel()).max(0) as usize;
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('I') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                buf.cursor = (buf.cursor as i64 + doc.start_of_line_rel(true)).max(0) as usize;
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('o') => {
+                self.open_line(buf, false);
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('O') => {
+                self.open_line(buf, true);
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('x') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let avail = doc.cur_line().1 - buf.cursor;
+                let n = total.min(avail);
+                if n > 0 {
+                    let text = buf.delete(n);
+                    self.clipboard = ClipboardData { text, kind: SelectionKind::Chars };
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('X') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let n = total.min(doc.col_of(buf.cursor));
+                if n > 0 {
+                    let text = buf.delete_before_cursor(n);
+                    self.clipboard = ClipboardData { text, kind: SelectionKind::Chars };
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('s') => {
+                let text = buf.delete(total);
+                self.clipboard = ClipboardData { text, kind: SelectionKind::Chars };
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('S') => {
+                self.change_current_line(buf);
+                self.clear_pending();
+            }
+            ViKey::Char('D') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let n = doc.end_of_line_rel().max(0) as usize;
+                let text = buf.delete(n);
+                self.clipboard = ClipboardData { text, kind: SelectionKind::Chars };
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('C') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let n = doc.end_of_line_rel().max(0) as usize;
+                let text = buf.delete(n);
+                self.clipboard = ClipboardData { text, kind: SelectionKind::Chars };
+                self.mode = ViMode::Insert;
+                self.clear_pending();
+            }
+            ViKey::Char('d') => {
+                self.operator = Some(ViOp::Delete);
+                self.operator_count = self.count.take();
+            }
+            ViKey::Char('c') => {
+                self.operator = Some(ViOp::Change);
+                self.operator_count = self.count.take();
+            }
+            ViKey::Char('y') => {
+                self.operator = Some(ViOp::Yank);
+                self.operator_count = self.count.take();
+            }
+            ViKey::Char('>') => {
+                self.operator = Some(ViOp::Indent);
+                self.operator_count = self.count.take();
+            }
+            ViKey::Char('<') => {
+                self.operator = Some(ViOp::Unindent);
+                self.operator_count = self.count.take();
+            }
+            ViKey::Char('Y') => {
+                self.yank_lines(buf, total);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('p') => {
+                let data = self.paste_data();
+                buf.paste_clipboard_data(&data, PasteMode::ViAfter, total);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('P') => {
+                let data = self.paste_data();
+                buf.paste_clipboard_data(&data, PasteMode::ViBefore, total);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('r') => {
+                self.mode = ViMode::ReplaceSingle;
+                self.clear_pending();
+            }
+            ViKey::Char('R') => {
+                self.mode = ViMode::Replace;
+                self.clear_pending();
+            }
+            ViKey::Char('u') => {
+                for _ in 0..total {
+                    match self.undo_stack.pop() {
+                        Some((text, cursor)) => {
+                            buf.restore_document(&text, cursor);
+                            self.just_undid = true;
+                        }
+                        None => break,
+                    }
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('J') => {
+                self.join_lines(buf, total, " ");
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('~') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                if buf.cursor < chars.len() && chars[buf.cursor] != '\n' {
+                    let swapped = vi_transform_text(ViOp::SwapCase, &chars[buf.cursor].to_string());
+                    buf.insert_text_overwrite(&swapped, true);
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('+') => {
+                self.move_vertical(buf, total, false);
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.start_of_line_rel(true));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('-') => {
+                self.move_vertical(buf, total, true);
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.start_of_line_rel(true));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('v') => {
+                self.selection = Some((buf.cursor, SelectionKind::Chars));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('V') => {
+                self.selection = Some((buf.cursor, SelectionKind::Lines));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('g') => {
+                self.pending_g = true;
+            }
+            ViKey::Char('z') => {
+                self.pending_z = true;
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('q') | ViKey::Char('@') => {
+                // Macros are not ported; the register name key is eaten.
+                self.pending_macro = true;
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('G') => {
+                if self.count.is_some() {
+                    let n = total;
+                    self.count = None;
+                    self.register = None;
+                    return ViOutcome::HistoryTo(n.saturating_sub(1));
+                }
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let start = doc.translate(doc.line_count() - 1, 0);
+                self.cursor_to(buf, start as i64);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('H') => {
+                self.cursor_to(buf, 0);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('M') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, doc.translate(doc.line_count() / 2, 0) as i64);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('L') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, doc.translate(doc.line_count() - 1, 0) as i64);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('j') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                if doc.row_of(buf.cursor) < doc.line_count() - 1 {
+                    self.move_vertical(buf, total, false);
+                    self.count = None;
+                    self.register = None;
+                } else {
+                    self.count = None;
+                    self.register = None;
+                    return ViOutcome::HistoryDown { count: total, to_start: true };
+                }
+            }
+            ViKey::Char('k') => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                if doc.row_of(buf.cursor) > 0 {
+                    self.move_vertical(buf, total, true);
+                    self.count = None;
+                    self.register = None;
+                } else {
+                    self.count = None;
+                    self.register = None;
+                    return ViOutcome::HistoryUp { count: total, to_start: true };
+                }
+            }
+            ViKey::Char(c @ ('f' | 'F' | 't' | 'T')) => {
+                self.waiting_find = Some(c);
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char(';') => {
+                let obj = self.repeat_find_object(buf, false, total);
+                self.cursor_to(buf, buf.cursor as i64 + obj.start);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char(',') => {
+                let obj = self.repeat_find_object(buf, true, total);
+                self.cursor_to(buf, buf.cursor as i64 + obj.start);
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('n') | ViKey::Char('N') | ViKey::Char('#') | ViKey::Char('*')
+            | ViKey::Char('/') | ViKey::Char('?') => {
+                // Buffer search (prompt_toolkit search mode) is not ported;
+                // `/` also starts FreeHand's command menu in insert mode.
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Backspace => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.left_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Left => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.left_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Right => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.right_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char(c) => {
+                match self.motion_object(buf, c, total) {
+                    Some(obj) => {
+                        self.cursor_to(buf, buf.cursor as i64 + obj.start);
+                    }
+                    None => {}
+                }
+                self.count = None;
+                self.register = None;
+            }
+            _ => {
+                self.count = None;
+                self.register = None;
+            }
+        }
+        self.preferred_col = None;
+        ViOutcome::Consumed
+    }
+
+    fn paste_data(&self) -> ClipboardData {
+        match self.register {
+            Some(name) => self
+                .named_registers
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| self.clipboard.clone()),
+            None => self.clipboard.clone(),
+        }
+    }
+
+    fn open_line(&mut self, buf: &mut InputBuffer, above: bool) {
+        let chars: Vec<char> = buf.text.chars().collect();
+        let doc = ViDoc { t: &chars, cur: buf.cursor };
+        let (ls, le) = doc.cur_line();
+        let mut margin = String::new();
+        for &c in &chars[ls..le] {
+            if c.is_whitespace() {
+                margin.push(c);
+            } else {
+                break;
+            }
+        }
+        if above {
+            let insert = format!("{margin}\n");
+            Self::restore_range(buf, ls, ls, &insert, ls + margin.chars().count());
+        } else {
+            let insert = format!("\n{margin}");
+            let cursor = le + 1 + margin.chars().count();
+            Self::restore_range(buf, le, le, &insert, cursor);
+        }
+    }
+
+    /// Keys with a visual selection active (prompt_toolkit selection mode).
+    fn selection_key(&mut self, buf: &mut InputBuffer, key: ViKey) -> ViOutcome {
+        let total = self.total_count();
+        match key {
+            ViKey::Char('v') => {
+                match self.selection {
+                    Some((_, SelectionKind::Chars)) => self.selection = None,
+                    Some((anchor, _)) => self.selection = Some((anchor, SelectionKind::Chars)),
+                    None => {}
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('V') => {
+                match self.selection {
+                    Some((_, SelectionKind::Lines)) => self.selection = None,
+                    Some((anchor, _)) => self.selection = Some((anchor, SelectionKind::Lines)),
+                    None => {}
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('i') | ViKey::Char('a') => {
+                if let ViKey::Char(p) = key {
+                    self.waiting_prefix = Some(p);
+                }
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('g') => {
+                self.pending_g = true;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char(c @ ('f' | 'F' | 't' | 'T')) => {
+                self.waiting_find = Some(c);
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('d') | ViKey::Char('c') | ViKey::Char('y') => {
+                let (s, e, kind) = self.selection_range(buf);
+                let op = match key {
+                    ViKey::Char('d') => ViOp::Delete,
+                    ViKey::Char('c') => ViOp::Change,
+                    _ => ViOp::Yank,
+                };
+                self.cut_range(buf, s, e, kind == SelectionKind::Lines, op);
+                self.selection = None;
+                self.clear_pending();
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('x') => {
+                let (s, e, kind) = self.selection_range(buf);
+                self.cut_range(buf, s, e, kind == SelectionKind::Lines, ViOp::Delete);
+                self.selection = None;
+                self.clear_pending();
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('>') | ViKey::Char('<') => {
+                let (s, e, _) = self.selection_range(buf);
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                let from_row = doc.row_of(s);
+                let to_row = doc.row_of(e.saturating_sub(1).max(s));
+                if key == ViKey::Char('>') {
+                    self.indent_lines(buf, from_row, to_row, total);
+                } else {
+                    self.unindent_lines(buf, from_row, to_row, total);
+                }
+                self.selection = None;
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('~') => {
+                self.transform_selection(buf, ViOp::SwapCase);
+                self.selection = None;
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Char('j') => {
+                self.move_vertical(buf, total, false);
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('k') => {
+                self.move_vertical(buf, total, true);
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('J') => {
+                self.join_selected_lines(buf);
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char('p') | ViKey::Char('P') => {
+                // prompt_toolkit pastes over the selection.
+                let (s, e, kind) = self.selection_range(buf);
+                let data = self.paste_data();
+                let before = key == ViKey::Char('P');
+                self.cut_range(buf, s, e, kind == SelectionKind::Lines, ViOp::Delete);
+                // cut_range stored the cut in the clipboard; paste the
+                // originally fetched data.
+                self.selection = None;
+                buf.paste_clipboard_data(
+                    &data,
+                    if before { PasteMode::ViBefore } else { PasteMode::ViAfter },
+                    total,
+                );
+                self.clipboard = data;
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Char(c) => {
+                match self.motion_object(buf, c, total) {
+                    Some(obj) => self.selection_motion(buf, obj),
+                    None => {}
+                }
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Left => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.left_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Right => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.right_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            ViKey::Up => {
+                self.move_vertical(buf, total, true);
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Down => {
+                self.move_vertical(buf, total, false);
+                self.count = None;
+                self.register = None;
+                return ViOutcome::Consumed;
+            }
+            ViKey::Backspace => {
+                let chars: Vec<char> = buf.text.chars().collect();
+                let doc = ViDoc { t: &chars, cur: buf.cursor };
+                self.cursor_to(buf, buf.cursor as i64 + doc.left_rel(total));
+                self.count = None;
+                self.register = None;
+            }
+            _ => {
+                self.count = None;
+                self.register = None;
+            }
+        }
+        ViOutcome::Consumed
+    }
+}
+
+fn vi_find_forward_char(doc: &ViDoc, ch: char, count: usize) -> Option<i64> {
+    // prompt_toolkit `find`: search after the cursor, current excluded.
+    let mut seen = 0;
+    for i in doc.cur + 1..doc.len() {
+        if doc.t[i] == ch {
+            seen += 1;
+            if seen == count {
+                return Some(i as i64 - doc.cur as i64);
+            }
+        }
+    }
+    None
+}
+
+fn vi_find_backwards_char(doc: &ViDoc, ch: char, count: usize) -> Option<i64> {
+    let mut seen = 0;
+    let mut i = doc.cur;
+    while i > 0 {
+        i -= 1;
+        if doc.t[i] == ch {
+            seen += 1;
+            if seen == count {
+                return Some(i as i64 - doc.cur as i64);
+            }
+        }
+    }
+    None
+}
+
 /// The span of the placeholder Backspace (*before* the cursor) or Delete
 /// would cut, in *text* at *cursor* (upstream `InputArea._placeholder`).
 pub fn placeholder_span(text: &str, cursor: usize, before: bool) -> Option<(usize, usize)> {

@@ -35,8 +35,8 @@ use serde_json::{json, Value};
 use crate::agent::{Agent, CancelState};
 use crate::tui::{
     accept_menu, picker_body, select_key, suggest_menu, FindMode, FindState, Fragments,
-    InputBuffer, LogConsole,
-    SelectKey, SelectKeyResult, SelectOutcome, SelectState, MENU_ROWS,
+    InputBuffer, LogConsole, SelectKey, SelectKeyResult, SelectOutcome, SelectState, ViKey,
+    ViMode, ViOutcome, ViState, MENU_ROWS,
 };
 use crate::ui::{self, Renderer};
 use crate::util;
@@ -137,6 +137,8 @@ struct Ui {
     quit: bool,
     model: String,
     session_label: String,
+    vim: bool,
+    vi: ViState,
 }
 
 fn fresh_agent(dir: &Path) -> Agent {
@@ -515,7 +517,7 @@ impl Ui {
                 name,
                 "help" | "quit" | "exit" | "q" | "new" | "transcript" | "status" | "model"
                     | "effort" | "thinking" | "resume" | "rename" | "fork" | "branch" | "diff"
-                    | "copy" | "export" | "usage" | "skills" | "undo" | "theme" | "mouse"
+                    | "copy" | "export" | "usage" | "skills" | "undo" | "theme" | "mouse" | "vim"
             ) {
                 return;
             }
@@ -677,6 +679,25 @@ impl Ui {
             }
             "theme" => {
                 self.theme_command(arg);
+                false
+            }
+            "vim" => {
+                let on = match arg {
+                    "on" => true,
+                    "off" => false,
+                    _ => !self.vim,
+                };
+                self.vim = on;
+                self.vi.reset_mode();
+                let _ = session::save_setting(
+                    "editor_mode",
+                    json!(if on { "vim" } else { "emacs" }),
+                );
+                self.notice(if on {
+                    "Vim keys in the input: Esc for normal mode (Esc there stops the model), i to type again. /vim turns them off."
+                } else {
+                    "The usual keys in the input again."
+                });
                 false
             }
             "mouse" => {
@@ -2204,6 +2225,7 @@ impl Ui {
         if self.find.mode.is_some() {
             self.find.end(Some(&mut self.console.log));
         }
+        self.vi.clear_undo();
         let text = std::mem::take(&mut self.input.text);
         self.input.cursor = 0;
         self.history_idx = None;
@@ -2259,6 +2281,46 @@ impl Ui {
             let len = text.chars().count();
             self.input.set_document(&text, len);
         }
+    }
+
+    /// Vi `auto_up`/`auto_down` landing on the history (prompt_toolkit:
+    /// `j`/`k` at the edge line, arrows and Ctrl-N/P anywhere off the
+    /// buffer's own lines): `count` entries back or forward, the cursor
+    /// at the entry's start when `to_start` (`j`/`k`), else its end.
+    fn history_up_n(&mut self, count: usize, to_start: bool) {
+        let before = self.input.text.clone();
+        for _ in 0..count.max(1) {
+            self.history_up();
+        }
+        if to_start && (self.history_idx.is_some() || self.input.text != before) {
+            self.input.cursor = 0;
+        }
+    }
+
+    fn history_down_n(&mut self, count: usize, to_start: bool) {
+        let before = self.input.text.clone();
+        for _ in 0..count.max(1) {
+            self.history_down();
+        }
+        if to_start && (self.history_idx.is_some() || self.input.text != before) {
+            self.input.cursor = 0;
+        }
+    }
+
+    /// Vi `nG`: go to history item `idx` (0-based from the oldest), cursor
+    /// at its end (prompt_toolkit `go_to_history`).
+    fn history_to(&mut self, idx: usize) {
+        if self.busy || self.history.is_empty() {
+            return;
+        }
+        if self.history_idx.is_none() {
+            self.history_stash = self.input.text.clone();
+        }
+        let idx = idx.min(self.history.len() - 1);
+        self.history_idx = Some(idx);
+        let text = self.for_history(&self.history[idx].clone());
+        let len = text.chars().count();
+        self.input.set_document(&text, len);
     }
 
     fn project_history(&self) -> Option<inputs::ProjectHistory> {
@@ -2854,6 +2916,9 @@ impl Ui {
         if self.models_pending {
             return "Listing the models…".to_string();
         }
+        if self.vim && self.vi.mode != ViMode::Insert {
+            return "-- NORMAL -- · i or a to type".to_string();
+        }
         if self.busy {
             if let Ok(r) = self.renderer.lock() {
                 return format!("● {}", r.doing(util::now()));
@@ -3062,6 +3127,29 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
     frame.render_widget(footer, chunks[next + 1]);
 }
 
+/// One crossterm key as the vi layer sees it; Alt-modified keys (Alt-P,
+/// Alt-↑↓) and Tab stay FreeHand's, so they map to nothing here.
+fn vi_key(key: &KeyEvent) -> Option<ViKey> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Char(c) if ctrl && !alt => Some(ViKey::CtrlChar(c.to_ascii_lowercase())),
+        KeyCode::Char(c) if !ctrl && !alt => Some(ViKey::Char(c)),
+        KeyCode::Esc if !ctrl && !alt => Some(ViKey::Esc),
+        KeyCode::Enter if !ctrl && !alt => Some(ViKey::Enter),
+        KeyCode::Backspace if !ctrl && !alt => Some(ViKey::Backspace),
+        KeyCode::Delete if !ctrl && !alt => Some(ViKey::Delete),
+        KeyCode::Left if !ctrl && !alt => Some(ViKey::Left),
+        KeyCode::Right if !ctrl && !alt => Some(ViKey::Right),
+        KeyCode::Up if !ctrl && !alt => Some(ViKey::Up),
+        KeyCode::Down if !ctrl && !alt => Some(ViKey::Down),
+        KeyCode::Home if !ctrl && !alt => Some(ViKey::Home),
+        KeyCode::End if !ctrl && !alt => Some(ViKey::End),
+        KeyCode::Insert if !ctrl && !alt => Some(ViKey::Insert),
+        _ => None,
+    }
+}
+
 fn handle_key(ui: &mut Ui, key: KeyEvent) {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -3176,6 +3264,55 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                 return;
             }
             _ => {}
+        }
+    }
+    // Vi editing (`/vim`, upstream prompt_toolkit `EditingMode.VI`): the vi
+    // layer owns its keys; what it does not own falls through to the
+    // bindings below (FreeHand's own Ctrl keys stay bound in every mode,
+    // and Enter submits from navigation mode too).
+    let mut vi_snapshot: Option<(String, usize, ViMode)> = None;
+    if ui.vim && ui.pending_rename.is_none() {
+        if let Some(vk) = vi_key(&key) {
+            let before = (ui.input.text.clone(), ui.input.cursor);
+            let mode_before = ui.vi.mode;
+            match ui.vi.apply_key(&mut ui.input, vk) {
+                ViOutcome::Consumed => {
+                    if !ui.vi.just_undid()
+                        && (ui.input.text.as_str(), ui.input.cursor)
+                            != (before.0.as_str(), before.1)
+                    {
+                        ui.vi.push_undo(before);
+                    }
+                    if !ui.busy {
+                        ui.refresh_menu();
+                    }
+                    return;
+                }
+                ViOutcome::HistoryUp { count, to_start } => {
+                    ui.history_up_n(count, to_start);
+                    if !ui.busy {
+                        ui.refresh_menu();
+                    }
+                    return;
+                }
+                ViOutcome::HistoryDown { count, to_start } => {
+                    ui.history_down_n(count, to_start);
+                    if !ui.busy {
+                        ui.refresh_menu();
+                    }
+                    return;
+                }
+                ViOutcome::HistoryTo(idx) => {
+                    ui.history_to(idx);
+                    if !ui.busy {
+                        ui.refresh_menu();
+                    }
+                    return;
+                }
+                ViOutcome::Fallthrough => {
+                    vi_snapshot = Some((before.0, before.1, mode_before));
+                }
+            }
         }
     }
     match key.code {
@@ -3312,6 +3449,16 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         }
         _ => {}
     }
+    // Plain insert-mode typing the vi layer passed through is undoable
+    // here (one snapshot per keystroke; coarser than prompt_toolkit).
+    if let Some((text, cursor, mode_before)) = vi_snapshot {
+        if mode_before == ViMode::Insert
+            && matches!(key.code, KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete)
+            && (ui.input.text != text || ui.input.cursor != cursor)
+        {
+            ui.vi.push_undo((text, cursor));
+        }
+    }
     if !ui.busy {
         ui.refresh_menu();
     }
@@ -3391,6 +3538,11 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         images: Vec::new(),
         image_paths: HashMap::new(),
         quit: false,
+        vim: session::load_settings()
+            .get("editor_mode")
+            .and_then(Value::as_str)
+            == Some("vim"),
+        vi: ViState::new(),
     };
     let has_items = ui.agent.as_ref().map(|a| !a.items.is_empty()).unwrap_or(false);
     ui.refresh_menu_sources();
