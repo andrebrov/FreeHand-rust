@@ -3600,6 +3600,35 @@ fn log_line(frags: &Fragments) -> Line<'static> {
     Line::from(spans)
 }
 
+/// The running command under the activity line, with the tail of what it has
+/// written so far (upstream `Interactive.activity`, ui.py:1405): the command's
+/// first line with its own clock, then the last `TAIL_LINES` of its output
+/// file — unless expanded, when the full output is already in the log.
+fn busy_activity_lines(r: &mut Renderer, width: usize, now: f64) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some((name, args)) = &r.tool else { return out };
+    if name != "bash" {
+        return out;
+    }
+    let command = args.get("command").and_then(Value::as_str).unwrap_or("").to_string();
+    let started = r.phase_t0;
+    let expanded = r.expanded;
+    let clock = format!(" · {}", ui::duration(now - started));
+    let first = command.trim().lines().next().unwrap_or("");
+    let fit_w = width.saturating_sub(8 + ui::cwidth(&clock)).max(12);
+    out.push(format!("{}  $ {}{}", ui::PIPE, ui::fit(first, fit_w), clock));
+    if !expanded {
+        for line in r.live_tail(ui::TAIL_LINES, now) {
+            out.push(format!(
+                "{}    {}",
+                ui::PIPE,
+                ui::fit(&ui::plain_line(&line), width.saturating_sub(8).max(12))
+            ));
+        }
+    }
+    out
+}
+
 fn render_console(frame: &mut ratatui::Frame, ui: &mut Ui, log_area: ratatui::layout::Rect) {
     if log_area.height == 0 {
         return;
@@ -3665,6 +3694,17 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
         Vec::new()
     };
     let menu_rows = menu_lines.len() as u16;
+    // While a bash command runs, its line and live output tail sit above the
+    // input (upstream `activity` window).
+    let activity_lines: Vec<String> = if ui.busy {
+        match ui.renderer.lock() {
+            Ok(mut r) => busy_activity_lines(&mut r, width, util::now()),
+            Err(_) => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let activity_rows = activity_lines.len() as u16;
     // The shortcuts help sits under the input (upstream layout), hidden
     // while the menu is up; the footer row below it stays blank.
     let help_lines: Vec<Line<'static>> =
@@ -3680,6 +3720,9 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
     let mut constraints = vec![Constraint::Min(0)];
     if menu_rows > 0 {
         constraints.push(Constraint::Length(menu_rows));
+    }
+    if activity_rows > 0 {
+        constraints.push(Constraint::Length(activity_rows));
     }
     constraints.push(Constraint::Length(input_rows));
     if help_rows > 0 {
@@ -3698,6 +3741,13 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
     if menu_rows > 0 {
         let menu_widget = Paragraph::new(Text::from(menu_lines));
         frame.render_widget(menu_widget, chunks[next]);
+        next += 1;
+    }
+    if activity_rows > 0 {
+        let activity_widget = Paragraph::new(Text::from(
+            activity_lines.iter().map(|l| Line::from(l.as_str())).collect::<Vec<_>>(),
+        ));
+        frame.render_widget(activity_widget, chunks[next]);
         next += 1;
     }
     let input_area = chunks[next];
@@ -4395,6 +4445,38 @@ fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_activity_shows_command_clock_and_tail() {
+        let dir = std::env::temp_dir().join(format!("fh-activity-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outfile = dir.join("out.txt");
+        std::fs::write(&outfile, "$ echo hi\nsleep 30\none\ntwo\nthree\nfour\nfive\n").unwrap();
+        let mut r = Renderer::new(80, 24, true, "titles", &dir);
+        let now = 1_700_000_000.0;
+        r.phase_t0 = now - 3.0;
+        r.tool = Some((
+            "bash".to_string(),
+            json!({"command": "echo hi\nsleep 30"}).as_object().unwrap().clone(),
+        ));
+        r.tool_file = Some(outfile.display().to_string());
+        let lines = busy_activity_lines(&mut r, 80, now);
+        // command first line with its clock, then the last TAIL_LINES output lines
+        assert_eq!(lines.len(), 1 + ui::TAIL_LINES, "{lines:?}");
+        assert!(lines[0].contains("$ echo hi"), "{}", lines[0]);
+        assert!(lines[0].contains("· 3s"), "{}", lines[0]);
+        assert!(lines[1].contains("two"), "{}", lines[1]);
+        assert!(lines[4].contains("five"), "{}", lines[4]);
+        // expanded: the tail is in the log, so only the command line stays
+        r.expanded = true;
+        let lines = busy_activity_lines(&mut r, 80, now);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        // a non-bash tool shows nothing
+        r.expanded = false;
+        r.tool = Some(("read_file".to_string(), json!({}).as_object().unwrap().clone()));
+        assert!(busy_activity_lines(&mut r, 80, now).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn menu_lines_window_and_overflow() {
