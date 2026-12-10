@@ -69,6 +69,23 @@ enum PickerKind {
     PutBack { before: String, paths: Vec<String> },
     Theme,
     History { sent: Vec<String>, left: String },
+    Rewind { shown: Vec<Value>, records: Vec<Value>, offset: i64 },
+    RewindWhat { state: Box<RewindState> },
+    RewindOverwrite { state: Box<RewindState> },
+}
+
+/// What one rewind pick needs to execute (upstream `rewind` locals).
+#[derive(Clone)]
+struct RewindState {
+    pick: usize,
+    text: String,
+    first: String,
+    commit: String,
+    cut: Option<usize>,
+    keep: usize,
+    changes: Vec<(String, String)>,
+    options: Vec<String>,
+    what: String,
 }
 
 const THINKING_MODES: [&str; 3] = ["titles", "full", "off"];
@@ -101,6 +118,7 @@ struct Ui {
     picker: Option<Picker>,
     pending_rename: Option<PathBuf>,
     ctrl_x: bool,
+    last_esc: Option<std::time::Instant>,
     resume_everywhere: bool,
     models_pending: bool,
     pending_model_key: Option<(String, String)>,
@@ -213,6 +231,27 @@ fn workdir_of(agent: &Agent) -> PathBuf {
     } else {
         PathBuf::from(&agent.cfg.workdir)
     }
+}
+
+/// Append one sent message's record (upstream `send`'s `record` callback):
+/// where the transcript stood before it, and the files' checkpoint.
+fn append_message_record(dir: &Path, at: usize, commit: Option<&str>, text: &str) {
+    let mut records = crate::util::read_json(&dir.join("messages.json"))
+        .ok()
+        .flatten()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    records.push(json!({
+        "items": at,
+        "commit": commit,
+        "text": text.chars().take(4000).collect::<String>(),
+        "time": time,
+    }));
+    let _ = session::atomic_write_json(&dir.join("messages.json"), &Value::Array(records));
 }
 
 fn trusted(agent: &Agent) -> bool {
@@ -415,7 +454,9 @@ impl Ui {
         let snap_cwd = workdir_of(&agent);
         std::thread::spawn(move || {
             let mut snaps = crate::snapshots::Snapshots::new(&snap_home, &snap_cwd);
-            snaps.checkpoint(&text);
+            let at = agent.items.len();
+            let commit = snaps.checkpoint(&text);
+            append_message_record(&snap_home, at, commit.as_deref(), &text);
             let result = agent.submit(&text, parts, true).map_err(|e| e.to_string());
             if snaps.disabled.is_none() {
                 let entries = snaps.entries();
@@ -911,6 +952,314 @@ impl Ui {
         self.notice(&format!(
             "Undone: {n} file{} restored. The model will be told with your next message.",
             if n == 1 { "" } else { "s" }
+        ));
+    }
+
+    /// Esc Esc on what is typed (upstream `clear_input`): cleared, not lost —
+    /// ↑ brings it back, as it does a sent message.
+    fn clear_input(&mut self) {
+        let text = std::mem::take(&mut self.input.text);
+        self.input.cursor = 0;
+        self.history_idx = None;
+        self.history_stash.clear();
+        if !text.is_empty() {
+            self.history.push(text.clone());
+            self.store_history(&text);
+        }
+        self.flash("Cleared · ↑ brings it back", 2.0);
+    }
+
+    /// Esc Esc on an empty input (upstream `rewind`): pick one of your
+    /// messages to go back to before.
+    fn open_rewind(&mut self) {
+        let Some(agent) = self.agent.as_ref() else { return };
+        let dir = agent.h.clone();
+        let shown: Vec<Value> = crate::export::timeline(&dir)
+            .into_iter()
+            .filter(|e| {
+                e.get("kind").and_then(Value::as_str) == Some("user")
+                    && !e.get("queued").is_some_and(|v| v.as_bool().unwrap_or(!v.is_null()))
+            })
+            .collect();
+        if shown.is_empty() {
+            self.notice("Nothing to rewind yet.");
+            return;
+        }
+        let records = Self::read_messages(&dir);
+        let offset = shown.len() as i64 - records.len() as i64;
+        let rows: Vec<(String, String)> = shown
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                let text = e.get("text").and_then(Value::as_str).unwrap_or("");
+                let first = text.trim().lines().next().unwrap_or("").to_string();
+                let ago = (i as i64 - offset >= 0)
+                    .then(|| records.get((i as i64 - offset) as usize))
+                    .flatten()
+                    .and_then(|r| r.get("time").and_then(Value::as_f64))
+                    .map(ui::ago)
+                    .unwrap_or_default();
+                (first, ago)
+            })
+            .collect();
+        let initial = shown.len() - 1;
+        self.picker = Some(Picker {
+            state: SelectState::new(
+                "Rewind",
+                rows,
+                initial,
+                true,
+                None,
+            ),
+            subtitle: "Go back to before one of your messages: the conversation, the files, or both"
+                .to_string(),
+            keys_hint: String::new(),
+            kind: PickerKind::Rewind { shown, records, offset },
+        });
+    }
+
+    fn read_messages(dir: &Path) -> Vec<Value> {
+        crate::util::read_json(&dir.join("messages.json"))
+            .ok()
+            .flatten()
+            .and_then(|v| v.as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Where the transcript goes back to (upstream `cut_point`): before the
+    /// message's item (and any notes sent with it); None when a context edit
+    /// took the message out of the transcript.
+    fn cut_point(&self, record: Option<&Value>, text: &str, nth: usize) -> Option<usize> {
+        let agent = self.agent.as_ref()?;
+        let snippet: String = text.trim().chars().take(200).collect();
+        let found: Vec<usize> = agent
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                !snippet.is_empty() && crate::ui::user_item_text(item).contains(snippet.as_str())
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if let Some(record) = record {
+            let at = record.get("items").and_then(Value::as_i64).unwrap_or(0);
+            if at >= 0 && found.iter().any(|&i| (i as i64) >= at && (i as i64) <= at + 2) {
+                return Some(at as usize);
+            }
+        }
+        if found.is_empty() {
+            None
+        } else {
+            Some(found[nth.min(found.len() - 1)])
+        }
+    }
+
+    /// The message picked: what rewinding to before it could restore
+    /// (upstream `rewind`'s options).
+    fn rewind_choice(&mut self, shown: Vec<Value>, records: Vec<Value>, offset: i64, pick: usize) {
+        if pick >= shown.len() {
+            return;
+        }
+        let text = shown[pick]
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let first_of = |e: &Value| {
+            e.get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string()
+        };
+        let first = first_of(&shown[pick]);
+        let rec_idx = pick as i64 - offset;
+        let record = if rec_idx >= 0 && (rec_idx as usize) < records.len() {
+            Some(records[rec_idx as usize].clone())
+        } else {
+            None
+        };
+        let nth = shown[..pick].iter().filter(|e| first_of(e) == first).count();
+        let cut = self.cut_point(record.as_ref(), &text, nth);
+        let commit = record
+            .as_ref()
+            .and_then(|r| r.get("commit"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut changes: Vec<(String, String)> = Vec::new();
+        if !commit.is_empty() {
+            if let Some(mut snaps) = self.fresh_snaps() {
+                if snaps.disabled.is_none() {
+                    changes = snaps.changes_since(&commit).unwrap_or_default();
+                }
+            }
+        }
+        let files = format!(
+            "{} file{}",
+            changes.len(),
+            if changes.len() == 1 { "" } else { "s" }
+        );
+        let mut options: Vec<String> = Vec::new();
+        if !changes.is_empty() && cut.is_some() {
+            options.push("Restore code and conversation".to_string());
+        }
+        if cut.is_some() {
+            options.push("Restore conversation".to_string());
+        }
+        if !changes.is_empty() {
+            options.push("Restore code".to_string());
+        }
+        if options.is_empty() {
+            self.notice("Nothing to restore: the files have not changed since, and a context edit took this message out of the transcript.");
+            return;
+        }
+        options.push("Never mind".to_string());
+        let rows: Vec<(String, String)> = options
+            .iter()
+            .map(|o| {
+                let detail = match o.as_str() {
+                    "Restore code and conversation" => {
+                        format!("{files} and everything from this message on")
+                    }
+                    "Restore conversation" => "keep the files as they are".to_string(),
+                    "Restore code" => format!("{files}; keep the conversation"),
+                    _ => String::new(),
+                };
+                (o.clone(), detail)
+            })
+            .collect();
+        let keep = usize::try_from(rec_idx).unwrap_or(0);
+        self.picker = Some(Picker {
+            state: SelectState::new(
+                &format!("Rewind to before “{}”", ui::fit(&first, 50)),
+                rows,
+                0,
+                false,
+                None,
+            ),
+            subtitle: String::new(),
+            keys_hint: String::new(),
+            kind: PickerKind::RewindWhat {
+                state: Box::new(RewindState {
+                    pick,
+                    text,
+                    first,
+                    commit,
+                    cut,
+                    keep,
+                    changes,
+                    options,
+                    what: String::new(),
+                }),
+            },
+        });
+    }
+
+    /// Do the picked rewind (upstream `rewind`'s tail); on a snapshot
+    /// conflict, ask before overwriting (upstream `overwrite_ok`).
+    fn apply_rewind(&mut self, st: &RewindState, force: bool) {
+        let code = st.what.contains("code");
+        let talk = st.what.contains("conversation");
+        let changes = &st.changes;
+        if code && !st.commit.is_empty() && !changes.is_empty() {
+            let Some(mut snaps) = self.fresh_snaps() else { return };
+            match snaps.restore_to(&st.commit, true, force) {
+                Ok(_) => {}
+                Err(crate::snapshots::SnapshotError::Conflict { message, .. }) if !force => {
+                    self.notice(&message);
+                    let st = st.clone();
+                    self.picker = Some(Picker {
+                        state: SelectState::new(
+                            "Overwrite those changes too?",
+                            vec![
+                                (
+                                    "No, keep my changes".into(),
+                                    "nothing is restored".into(),
+                                ),
+                                (
+                                    "Yes, overwrite them".into(),
+                                    "/undo right after puts them back".into(),
+                                ),
+                            ],
+                            0,
+                            false,
+                            None,
+                        ),
+                        subtitle: String::new(),
+                        keys_hint: String::new(),
+                        kind: PickerKind::RewindOverwrite { state: Box::new(st) },
+                    });
+                    return;
+                }
+                Err(e) => {
+                    self.notice(&format!("The files could not be restored: {e}"));
+                    return;
+                }
+            }
+        }
+        let paths: Vec<String> = changes.iter().map(|(_, p)| p.clone()).collect();
+        let listing = join_paths(&paths, 20);
+        let files = format!(
+            "{} file{}",
+            changes.len(),
+            if changes.len() == 1 { "" } else { "s" }
+        );
+        if talk {
+            if let Some(cut) = st.cut {
+                let dir = self.agent.as_ref().map(|a| a.h.clone());
+                if let Some(agent) = self.agent.as_mut() {
+                    agent.items.truncate(cut);
+                    agent.save_transcript(true);
+                    agent.journal("rewind", json!({"users": st.pick}));
+                    agent.save_meta();
+                    if !code && !changes.is_empty() {
+                        agent.notes.push(format!(
+                            "[harness] the user rewound the conversation to before one of their messages; \
+                             the files kept the changes made after it: {listing}."
+                        ));
+                    }
+                }
+                if let Some(dir) = &dir {
+                    let mut records = Self::read_messages(dir);
+                    records.truncate(st.keep.min(records.len()));
+                    let _ = session::atomic_write_json(
+                        &dir.join("messages.json"),
+                        &Value::Array(records),
+                    );
+                }
+                let len = st.text.chars().count();
+                self.input.set_document(&st.text, len);
+                self.history_idx = None;
+                self.history_stash.clear();
+                self.console.clear();
+                self.replay_conversation(false);
+                if !self.busy {
+                    self.refresh_menu();
+                }
+            }
+        } else if code && !changes.is_empty() {
+            let first80: String = st.first.chars().take(80).collect();
+            if let Some(agent) = self.agent.as_mut() {
+                agent.notes.push(format!(
+                    "[harness] the user put the files back as they were before their message \
+                     “{first80}”: {listing}."
+                ));
+            }
+        }
+        let suffix = match st.what.as_str() {
+            "Restore code and conversation" => format!("the conversation and {files}"),
+            "Restore conversation" => "the conversation; the files stay as they are".to_string(),
+            "Restore code" => format!("{files}; the conversation stays"),
+            _ => String::new(),
+        };
+        self.notice(&format!(
+            "Rewound to before “{}”: {}.",
+            ui::fit(&st.first, 60),
+            suffix
         ));
     }
 
@@ -1588,6 +1937,27 @@ impl Ui {
                 SelectOutcome::Pick(Some(1)) => self.do_put_back(&before, &paths),
                 _ => self.undo_flow_fresh(),
             },
+            PickerKind::Rewind { shown, records, offset } => {
+                if let SelectOutcome::Pick(Some(pick)) = outcome {
+                    self.rewind_choice(shown, records, offset, pick);
+                }
+            }
+            PickerKind::RewindWhat { state } => {
+                if let SelectOutcome::Pick(Some(i)) = outcome {
+                    if let Some(what) = state.options.get(i).cloned() {
+                        if what != "Never mind" {
+                            let mut state = state;
+                            state.what = what;
+                            self.apply_rewind(&state, false);
+                        }
+                    }
+                }
+            }
+            PickerKind::RewindOverwrite { state } => {
+                if outcome == SelectOutcome::Pick(Some(1)) {
+                    self.apply_rewind(&state, true);
+                }
+            }
             PickerKind::Theme => match outcome {
                 SelectOutcome::Pick(Some(i)) => {
                     let name = ["auto", "dark", "light"].get(i).copied().unwrap_or("auto");
@@ -1762,6 +2132,9 @@ impl Ui {
                             self.open_resume_picker_scoped(self.resume_everywhere)
                         }
                         PickerKind::Resume { .. } => {}
+                        PickerKind::Rewind { .. }
+                        | PickerKind::RewindWhat { .. }
+                        | PickerKind::RewindOverwrite { .. } => {}
                     }
                 }
             }
@@ -2908,9 +3281,33 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
         KeyCode::Esc => {
             if ui.busy {
                 ui.stop_turn();
-            } else {
+            } else if ui.pending_rename.is_some() {
                 ui.pending_rename = None;
                 ui.input.set_document("", 0);
+            } else {
+                // Esc Esc within a second (upstream InputArea): clear the
+                // input, or rewind when it is already empty.
+                let now = std::time::Instant::now();
+                let again = ui
+                    .last_esc
+                    .map(|t| now.duration_since(t) < std::time::Duration::from_secs(1))
+                    .unwrap_or(false);
+                if again {
+                    ui.last_esc = None;
+                    if ui.input.text.is_empty() {
+                        ui.open_rewind();
+                    } else {
+                        ui.clear_input();
+                    }
+                } else {
+                    ui.last_esc = Some(now);
+                    let msg = if ui.input.text.is_empty() {
+                        "Esc again to rewind"
+                    } else {
+                        "Esc again to clear the input"
+                    };
+                    ui.flash(msg, 1.0);
+                }
             }
         }
         _ => {}
@@ -2973,6 +3370,7 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
         picker: None,
         pending_rename: None,
         ctrl_x: false,
+        last_esc: None,
         resume_everywhere: false,
         models_pending: false,
         pending_model_key: None,
