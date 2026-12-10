@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 pub const NO_RESULT: &str = "[harness] this tool call has no result: the agent process stopped before it returned";
 const RETRY_DELAY_S: f64 = 0.2;
 const CONNECTION_RETRY_DELAY_S: f64 = 5.0;
+/// Upstream `USAGE_LIMIT_CODE`: the stream/HTTP error code for a plan usage limit.
+const USAGE_LIMIT_CODE: &str = "subscription_sharing_usage_limit_exceeded";
 
 /// The turn was stopped from another thread (`cancel()`): raised through the running call, the tool, and
 /// the backoff sleep, and turned into the "cancelled" status at the loop's edge. Upstream raises it out
@@ -264,6 +266,12 @@ pub struct Agent {
     pub steerable: bool,
     pub tools_gate: Option<Arc<AtomicBool>>,
     pub log_to_stderr: bool,
+    /// Seconds waited between retries of the current/last model call (upstream `_retry_waited`,
+    /// carried on the error as `retried_s`); `failure_text` reports it.
+    pub retry_waited_s: f64,
+    /// How the person signs in again where they are (upstream `login_hint`): "`freehand login`"
+    /// headless, "/login" in the TUI.
+    pub login_hint: String,
 }
 
 impl Agent {
@@ -305,6 +313,8 @@ impl Agent {
             steerable: false,
             tools_gate: None,
             log_to_stderr: true,
+            retry_waited_s: 0.0,
+            login_hint: "`freehand login`".into(),
         }
     }
 
@@ -773,6 +783,8 @@ impl Agent {
         let plan = self.cfg.auth == "chatgpt";
         let body = provider::request_body(self.provider, &self.cfg, &self.prompt, &self.items, &self.meta.session_id, plan);
         let key = self.api_key_override.clone().or_else(|| provider::api_key(&self.cfg));
+        self.meta.auth = Some(if plan { "chatgpt" } else if key.is_some() { "api_key" } else { "none" }.into());
+        self.retry_waited_s = 0.0;
         let started = Instant::now();
         let mut retries = 0u32;
         let mut connection_retries = 0u32;
@@ -790,7 +802,6 @@ impl Agent {
                     let latency = started.elapsed().as_secs_f64();
                     let mut response = response;
                     response["_latency_s"] = json!(latency);
-                    self.meta.auth = Some(if key.is_some() { "api_key" } else { "none" }.into());
                     for text in std::mem::take(&mut self.pending_summaries) {
                         self.journal("reasoning", json!({"text": text}));
                     }
@@ -826,6 +837,7 @@ impl Agent {
                         if !self.backoff(wait, &text, None, &detail, "connection", None, connection_retries as u64, &mut waited)? {
                             return Err(e);
                         }
+                        self.retry_waited_s = waited;
                         connection_retries += 1;
                         continue;
                     }
@@ -836,6 +848,7 @@ impl Agent {
                     if !self.backoff(wait, &text, Some(status), &detail, "stream", Some(self.cfg.stream_max_retries as u64), retries as u64, &mut waited)? {
                         return Err(e);
                     }
+                    self.retry_waited_s = waited;
                     retries += 1;
                 }
             }
@@ -928,6 +941,16 @@ impl Agent {
                         return ("cancelled".into(), String::new());
                     }
                     let summary = self.failure_text(&e);
+                    let usage_code = match e.downcast_ref::<ProviderError>() {
+                        Some(ProviderError::Stream { code, .. }) => Some(code.clone()),
+                        Some(ProviderError::Http { body, .. }) => crate::auth::error_code(body),
+                        _ => None,
+                    };
+                    if usage_code.as_deref() == Some(USAGE_LIMIT_CODE) {
+                        return ("stopped_usage_limit".into(), format!(
+                            "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: {}",
+                            crate::auth::USAGE_URL));
+                    }
                     if let Some(pe) = e.downcast_ref::<ProviderError>() {
                         match pe {
                             ProviderError::Http { status, body, .. } => {
@@ -1044,8 +1067,73 @@ impl Agent {
         }
     }
 
+    /// A failed model call in words the person can act on (upstream `failure_text`): who answered, what
+    /// it means, the service's own message, and what to do; the raw body stays in the journal/call trace.
+    /// Status/body/code come from the `ProviderError` (upstream `ModelError`); `retried_s` is the retry
+    /// time `call_model` accumulated in `retry_waited_s`.
     fn failure_text(&self, error: &anyhow::Error) -> String {
-        format!("model call failed: {error}")
+        let host = api_hostname(&self.cfg.api_base);
+        let (status, body, code): (i32, String, Option<String>) = match error.downcast_ref::<ProviderError>() {
+            Some(ProviderError::Http { status, body, .. }) => (*status as i32, body.clone(), crate::auth::error_code(body)),
+            Some(ProviderError::Stream { code, body }) => (
+                if code == USAGE_LIMIT_CODE { 429 } else { 200 },
+                body.clone(),
+                crate::auth::error_code(body),
+            ),
+            Some(ProviderError::Interrupted(body)) => (200, body.clone(), crate::auth::error_code(body)),
+            Some(ProviderError::Unsupported(_)) | None => (0, connection_problem(error), None),
+        };
+        let mut detail = if status != 0 { error_detail(&body) } else { body };
+        // a sentence ends with a full stop, unless it ends with a link, which the stop would break when clicked
+        if !detail.ends_with(['.', '!', '?']) && !ends_with_url(&detail) {
+            detail.push('.');
+        }
+        let chatgpt = self.meta.auth.as_deref() == Some("chatgpt");
+        let env = self.cfg.api_key_env.clone().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| provider::get(&self.cfg.provider).api_key_env.to_string());
+        let retried = if self.retry_waited_s != 0.0 {
+            format!(", still after retrying for {:.0}s", self.retry_waited_s)
+        } else {
+            String::new()
+        };
+        let copilot = self.cfg.provider == provider::COPILOT || self.cfg.provider == "copilot";
+        if status == 0 {
+            return format!("No answer from {host}{retried}: {detail}");
+        }
+        if status == 401 && copilot {
+            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again.".into();
+        }
+        if status == 401 {
+            let fix = if chatgpt {
+                format!("Run {} to sign in again.", self.login_hint)
+            } else {
+                format!("Check the key in ${env}, or save a new one with {}.", self.login_hint)
+            };
+            let what = if chatgpt { "ChatGPT sign-in" } else { "API key" };
+            return format!("{host} did not accept the {what} (HTTP 401): {detail} {fix}");
+        }
+        if status == 402 || code.as_deref() == Some("insufficient_quota") {
+            return format!("{host} says the account has no credit or quota left (HTTP {status}): {detail}");
+        }
+        if status == 403 {
+            return format!("{host} refused the request (HTTP 403): {detail}");
+        }
+        if status == 404 {
+            return format!("{host} does not know the model {} or the address (HTTP 404): {detail} Pick another model with /model, or check api_base.", self.cfg.model);
+        }
+        if status == 413 {
+            return format!("The request is too large for {host} (HTTP 413): {detail}");
+        }
+        if status == 429 {
+            return format!("{host} is limiting requests from this account (HTTP 429){retried}: {detail}");
+        }
+        if status >= 500 {
+            return format!("{host} is failing (HTTP {status}){retried}: {detail}");
+        }
+        if status == 200 {
+            return format!("{host} sent a reply that could not be read{retried}: {detail}");
+        }
+        format!("{host} answered HTTP {status}: {detail}")
     }
 
     pub fn run(&mut self) -> Result<i32> {
@@ -1124,6 +1212,152 @@ impl Agent {
             self.provider.name()
         ))
     }
+}
+
+/// `urlparse(api_base).hostname` (upstream `failure_text`): the bare host, no port, or "the service".
+fn api_hostname(api_base: &str) -> String {
+    let s = api_base.trim();
+    let authority = s.split("://").nth(1).unwrap_or(s);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(rest),
+        None => authority.split(':').next().unwrap_or(authority),
+    };
+    let host = host.to_lowercase();
+    if host.is_empty() { "the service".into() } else { host }
+}
+
+/// Collapse whitespace runs to single spaces and trim (upstream `re.sub(r"\s+", " ", text).strip()`).
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Upstream `_innermost`: a gateway puts the service's whole error body inside its own message
+/// ("litellm.APIError: … {"error": {"message": "…"}} …"), and the innermost service message is the
+/// one that says what is wrong; anything else is the message whitespace-collapsed, cut at 400 chars.
+fn innermost(message: &str) -> String {
+    if let Some(start) = message.find('{') {
+        let mut stream = serde_json::Deserializer::from_str(&message[start..]).into_iter::<Value>();
+        if let Some(Ok(inner)) = stream.next() {
+            if inner.is_object() || inner.is_array() {
+                let deeper = error_detail(&inner.to_string());
+                if deeper != "no details" && !deeper.starts_with('{') {
+                    return deeper;
+                }
+            }
+        }
+    }
+    collapse_ws(message).chars().take(400).collect()
+}
+
+/// The message inside a service's error body (upstream `error_detail`): {"error": {"message"}}
+/// (OpenAI, Anthropic, most gateways), a list of those (Google), {"message"} or {"detail"}; an HTML
+/// page by its title; anything else as it came (tags stripped), cut short.
+pub(crate) fn error_detail(body: &str) -> String {
+    let text = body.trim();
+    let mut data: Option<Value> = serde_json::from_str(text).ok();
+    if let Some(Value::Array(list)) = &data {
+        if !list.is_empty() {
+            data = Some(list[0].clone());
+        }
+    }
+    if let Some(obj) = data.as_ref().and_then(Value::as_object) {
+        let inner: Option<&serde_json::Map<String, Value>> = match obj.get("error") {
+            Some(Value::String(s)) => return innermost(s),
+            Some(Value::Object(e)) => Some(e),
+            Some(_) => None,
+            None => Some(obj),
+        };
+        if let Some(e) = inner {
+            for key in ["message", "detail", "error_description"] {
+                if let Some(s) = e.get(key).and_then(Value::as_str) {
+                    if !s.trim().is_empty() {
+                        return innermost(s);
+                    }
+                }
+            }
+        }
+        if let Some(s) = obj.get("detail").and_then(Value::as_str) {
+            return innermost(s);
+        }
+    }
+    let lower = text.to_lowercase();
+    if let Some(open) = lower.find("<title>") {
+        let rest = &text[open + "<title>".len()..];
+        if let Some(close) = rest.to_lowercase().find("</title>") {
+            return rest[..close].trim().chars().take(200).collect();
+        }
+    }
+    // `<[^>]+>` -> " ", then collapse, cut at 400
+    let mut stripped = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '<' {
+            let mut probe = chars.clone();
+            let mut has_inner = false;
+            let mut closed = false;
+            for p in probe.by_ref() {
+                if p == '>' {
+                    closed = true;
+                    break;
+                }
+                has_inner = true;
+            }
+            if closed && has_inner {
+                stripped.push(' ');
+                chars = probe;
+                continue;
+            }
+        }
+        stripped.push(c);
+    }
+    let flat = collapse_ws(&stripped);
+    let flat: String = flat.chars().take(400).collect();
+    if flat.is_empty() { "no details".into() } else { flat }
+}
+
+/// Whether the text ends with a link (upstream `re.search(r"https?://\S+$", detail)`).
+fn ends_with_url(detail: &str) -> bool {
+    let tail = detail.rsplit(char::is_whitespace).next().unwrap_or(detail);
+    ["http://", "https://"].iter().any(|scheme| {
+        tail.find(scheme).map(|i| i + scheme.len() < tail.len()).unwrap_or(false)
+    })
+}
+
+/// What went wrong with a connection, in words (upstream `_connection_problem`): the reqwest/io error
+/// kinds map to upstream's sentences; anything else keeps the error's own text.
+fn connection_problem(error: &anyhow::Error) -> String {
+    let mut reqwest_error: Option<&reqwest::Error> = None;
+    let mut deepest = String::new();
+    for cause in error.chain() {
+        if reqwest_error.is_none() {
+            reqwest_error = cause.downcast_ref::<reqwest::Error>();
+        }
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            if io.kind() == std::io::ErrorKind::ConnectionRefused {
+                return "the connection was refused (is the service running at that address?)".into();
+            }
+        }
+        deepest = cause.to_string();
+    }
+    if let Some(re) = reqwest_error {
+        if re.is_timeout() {
+            return "the service did not answer in time".into();
+        }
+        if re.is_connect() {
+            let lower = deepest.to_lowercase();
+            if lower.contains("lookup") || lower.contains("dns")
+                || lower.contains("name or service not known") || lower.contains("no such host") {
+                return "the service's address could not be found (DNS); check the network or api_base".into();
+            }
+            if deepest.is_empty() {
+                return "no answer".into();
+            }
+            return format!("could not reach the service: {deepest}");
+        }
+    }
+    error.to_string()
 }
 
 fn retryable_status(status: u16, body: &str) -> bool {
@@ -1224,5 +1458,158 @@ mod tests {
         assert_eq!(agent.handle_refusal(&plain), None);
         let null_refusal = json!({"refusal": Value::Null, "output": []});
         assert_eq!(agent.handle_refusal(&null_refusal), None);
+    }
+
+    fn failure_agent(dir: &Path) -> Agent {
+        let mut agent = Agent::new(dir);
+        agent.cfg.api_base = "https://api.example.com:8443/v1".into();
+        agent.cfg.model = "fake".into();
+        agent
+    }
+
+    fn http_error(status: u16, body: &str) -> anyhow::Error {
+        anyhow::Error::new(ProviderError::Http { status, body: body.into(), retry_after: None })
+    }
+
+    #[test]
+    fn error_detail_reads_service_messages() {
+        assert_eq!(error_detail(r#"{"error":{"message":"  spaced   out  "}}"#), "spaced out");
+        assert_eq!(error_detail(r#"[{"error":{"message":"first"}}]"#), "first");
+        assert_eq!(error_detail(r#"{"detail":"nope"}"#), "nope");
+        assert_eq!(error_detail(r#"{"error":"plain failure"}"#), "plain failure");
+        assert_eq!(error_detail(r#"{"error":{"error_description":"desc here"}}"#), "desc here");
+        assert_eq!(error_detail("<html><title>Bad Gateway</title><body>x</body></html>"), "Bad Gateway");
+        assert_eq!(error_detail("<p>Something   broke</p>"), "Something broke");
+        assert_eq!(error_detail(""), "no details");
+        assert_eq!(error_detail("   "), "no details");
+        assert_eq!(error_detail("42"), "42");
+        // a gateway embedding the service's body in its own message: the innermost message wins
+        let wrapped = r#"{"error":{"message":"litellm.APIError: {\"error\": {\"message\": \"You have exceeded your monthly quota\"}} model group failed"}}"#;
+        assert_eq!(error_detail(wrapped), "You have exceeded your monthly quota");
+        let long = "x".repeat(500);
+        assert_eq!(error_detail(&long).chars().count(), 400);
+    }
+
+    #[test]
+    fn error_code_reads_dict_string_and_top_level() {
+        assert_eq!(crate::auth::error_code(r#"{"error":{"code":"c1","type":"t1"}}"#).as_deref(), Some("c1"));
+        assert_eq!(crate::auth::error_code(r#"{"error":{"type":"t1"}}"#).as_deref(), Some("t1"));
+        assert_eq!(crate::auth::error_code(r#"{"error":{"code":"","type":"t1"}}"#).as_deref(), Some("t1"));
+        assert_eq!(crate::auth::error_code(r#"{"error":"oops"}"#).as_deref(), Some("oops"));
+        assert_eq!(crate::auth::error_code(r#"{"code":"top"}"#).as_deref(), Some("top"));
+        assert_eq!(crate::auth::error_code("not json"), None);
+        assert_eq!(crate::auth::error_code(r#"[{"error":{"code":"inlist"}}]"#), None);
+    }
+
+    #[test]
+    fn failure_text_status_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = failure_agent(&dir.path().join("s1"));
+        let bad_key = r#"{"error":{"message":"Incorrect API key provided","code":"invalid_api_key"}}"#;
+        assert_eq!(
+            agent.failure_text(&http_error(401, bad_key)),
+            "api.example.com did not accept the API key (HTTP 401): Incorrect API key provided. \
+             Check the key in $OPENAI_API_KEY, or save a new one with `freehand login`."
+        );
+        agent.meta.auth = Some("chatgpt".into());
+        agent.login_hint = "/login".into();
+        assert_eq!(
+            agent.failure_text(&http_error(401, bad_key)),
+            "api.example.com did not accept the ChatGPT sign-in (HTTP 401): Incorrect API key provided. \
+             Run /login to sign in again."
+        );
+        agent.cfg.provider = "github-copilot".into();
+        assert_eq!(
+            agent.failure_text(&http_error(401, bad_key)),
+            "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+        );
+        agent.cfg.provider = "openai-responses".into();
+        agent.meta.auth = Some("api_key".into());
+        assert_eq!(
+            agent.failure_text(&http_error(402, r#"{"error":{"message":"You have exceeded your monthly quota"}}"#)),
+            "api.example.com says the account has no credit or quota left (HTTP 402): You have exceeded your monthly quota."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(400, r#"{"error":{"message":"no credit","code":"insufficient_quota"}}"#)),
+            "api.example.com says the account has no credit or quota left (HTTP 400): no credit."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(403, "forbidden zone")),
+            "api.example.com refused the request (HTTP 403): forbidden zone."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(404, "missing")),
+            "api.example.com does not know the model fake or the address (HTTP 404): missing. \
+             Pick another model with /model, or check api_base."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(413, "huge")),
+            "The request is too large for api.example.com (HTTP 413): huge."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(418, "teapot")),
+            "api.example.com answered HTTP 418: teapot."
+        );
+    }
+
+    #[test]
+    fn failure_text_retried_stream_and_no_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut agent = failure_agent(&dir.path().join("s2"));
+        agent.retry_waited_s = 7.4;
+        assert_eq!(
+            agent.failure_text(&http_error(429, "slow down")),
+            "api.example.com is limiting requests from this account (HTTP 429), still after retrying for 7s: slow down."
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(503, "down")),
+            "api.example.com is failing (HTTP 503), still after retrying for 7s: down."
+        );
+        let stream = anyhow::Error::new(ProviderError::Stream { code: "server_error".into(), body: "garbled".into() });
+        assert_eq!(
+            agent.failure_text(&stream),
+            "api.example.com sent a reply that could not be read, still after retrying for 7s: garbled."
+        );
+        let usage_stream = anyhow::Error::new(ProviderError::Stream { code: USAGE_LIMIT_CODE.into(), body: "limit".into() });
+        assert_eq!(
+            agent.failure_text(&usage_stream),
+            "api.example.com is limiting requests from this account (HTTP 429), still after retrying for 7s: limit."
+        );
+        agent.retry_waited_s = 0.0;
+        assert_eq!(
+            agent.failure_text(&anyhow::anyhow!("dial boom")),
+            "No answer from api.example.com: dial boom."
+        );
+        let refused = anyhow::Error::new(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"));
+        assert_eq!(
+            agent.failure_text(&refused),
+            "No answer from api.example.com: the connection was refused (is the service running at that address?)."
+        );
+    }
+
+    #[test]
+    fn failure_text_detail_punctuation_and_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = failure_agent(&dir.path().join("s3"));
+        // a trailing link gets no full stop (the stop would break the link when clicked)
+        assert_eq!(
+            agent.failure_text(&http_error(403, "see https://example.com/docs#auth")),
+            "api.example.com refused the request (HTTP 403): see https://example.com/docs#auth"
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(403, "stop right there!")),
+            "api.example.com refused the request (HTTP 403): stop right there!"
+        );
+        assert_eq!(
+            agent.failure_text(&http_error(403, "really?")),
+            "api.example.com refused the request (HTTP 403): really?"
+        );
+        // no api_base parses to a host: upstream falls back to "the service"
+        let mut agent = failure_agent(&dir.path().join("s4"));
+        agent.cfg.api_base = String::new();
+        assert_eq!(
+            agent.failure_text(&http_error(403, "nope")),
+            "the service refused the request (HTTP 403): nope."
+        );
     }
 }

@@ -365,6 +365,56 @@ fn serve_one_sse(body: String) -> (String, std::thread::JoinHandle<()>) {
     (url, handle)
 }
 
+fn serve_status(status: u16, body: String) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = Vec::new();
+        let mut header_end = None;
+        while header_end.is_none() {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos + 4);
+            }
+        }
+        let header_end = header_end.unwrap_or(buf.len());
+        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let len = headers
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + len {
+            let mut chunk = [0u8; 4096];
+            let n = stream.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let reason = match status {
+            400 => "Bad Request",
+            401 => "Unauthorized",
+            _ => "Error",
+        };
+        write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+        stream.write_all(body.as_bytes()).unwrap();
+        stream.flush().unwrap();
+    });
+    (url, handle)
+}
+
 fn session_dirs(home: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut dirs: Vec<_> = std::fs::read_dir(home.join("sessions"))
         .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect())
@@ -520,6 +570,67 @@ fn print_refusal_stops_turn_and_keeps_nothing() {
     let journal = std::fs::read_to_string(dirs[0].join("log").join("journal.jsonl")).unwrap();
     assert!(journal.contains("\"kind\":\"refusal\""), "{journal}");
     assert!(journal.contains("\"discarded_blocks\":1"), "{journal}");
+    handle.join().unwrap();
+}
+
+#[test]
+fn print_http_401_reports_failure_text() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let body = r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error","code":"invalid_api_key"}}"#.to_string();
+    let (base, handle) = serve_status(401, body);
+    let api_base = format!("{base}/v1");
+    let out = run_in(
+        home.path(),
+        work.path(),
+        &["-p", "do the thing", "--json", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"],
+        &[],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}{}", stdout(&out), stderr(&out));
+    let lines: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["status"], "error");
+    assert_eq!(
+        result["summary"],
+        "127.0.0.1 did not accept the API key (HTTP 401): Incorrect API key provided. \
+         Check the key in $FH_TEST_KEY, or save a new one with `freehand login`."
+    );
+    handle.join().unwrap();
+}
+
+#[test]
+fn print_usage_limit_stops_with_plan_wording() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let body = r#"{"error":{"message":"usage limit","code":"subscription_sharing_usage_limit_exceeded"}}"#.to_string();
+    let (base, handle) = serve_status(400, body);
+    let api_base = format!("{base}/v1");
+    let out = run_in(
+        home.path(),
+        work.path(),
+        &["-p", "do the thing", "--json", "--api-base", api_base.as_str(), "--model", "fake", "--api-key-env", "FH_TEST_KEY"],
+        &[],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1), "{}{}", stdout(&out), stderr(&out));
+    let lines: Vec<serde_json::Value> = stdout(&out)
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let result = lines.last().unwrap();
+    assert_eq!(result["type"], "result");
+    assert_eq!(result["status"], "stopped_usage_limit");
+    assert_eq!(
+        result["summary"],
+        "Usage limit reached on your ChatGPT plan (or on Freehand's share of it). Manage usage: https://chatgpt.com/settings/usage"
+    );
     handle.join().unwrap();
 }
 

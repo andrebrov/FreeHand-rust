@@ -10,6 +10,27 @@ use std::path::PathBuf;
 
 pub const USAGE_URL: &str = "https://chatgpt.com/settings/usage";
 
+/// The error code inside a service's error body (upstream `auth.error_code`): the `error` object's
+/// `code` or `type`, a string `error` itself, or a top-level `code`. Non-string codes read as absent.
+pub fn error_code(body: &str) -> Option<String> {
+    let data: Value = serde_json::from_str(body).ok()?;
+    let obj = data.as_object()?;
+    match obj.get("error") {
+        Some(Value::Object(err)) => {
+            for key in ["code", "type"] {
+                if let Some(s) = err.get(key).and_then(Value::as_str) {
+                    if !s.is_empty() {
+                        return Some(s.to_string());
+                    }
+                }
+            }
+            None
+        }
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => obj.get("code").and_then(Value::as_str).map(str::to_string),
+    }
+}
+
 pub const GOOGLE_INSTALL: &str = "Vertex AI needs Google's sign-in library: pip install 'freehand-ai[vertex]'";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

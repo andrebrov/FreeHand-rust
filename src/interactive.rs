@@ -149,6 +149,7 @@ struct Ui {
 
 fn fresh_agent(dir: &Path) -> Agent {
     let mut agent = Agent::new(dir);
+    agent.login_hint = "/login".into(); // a failed sign-in is fixed from here, without leaving (upstream ui.open)
     agent.load_config();
     agent.api_key_override = auth::credentials(&agent.cfg).ok().and_then(|(key, _)| key);
     let _ = agent.start();
@@ -4264,6 +4265,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
 }
 
 pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()> {
+    agent.login_hint = "/login".into(); // a failed sign-in is fixed from here, without leaving (upstream ui.open)
     agent.api_key_override = auth::credentials(&agent.cfg).ok().and_then(|(key, _)| key);
     let _ = agent.start();
     let (tw, th) = crossterm::terminal::size().unwrap_or((80, 24));
