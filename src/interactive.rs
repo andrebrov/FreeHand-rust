@@ -139,6 +139,8 @@ struct Ui {
     session_label: String,
     vim: bool,
     vi: ViState,
+    help: bool,
+    help_page: usize,
 }
 
 fn fresh_agent(dir: &Path) -> Agent {
@@ -2203,8 +2205,10 @@ impl Ui {
         self.menu = suggest_menu(&before, &self.commands, Some(&matcher));
     }
 
-    /// Upstream `_text_changed`: a fresh menu at the first row, open.
+    /// Upstream `_text_changed`: a fresh menu at the first row, open; any
+    /// text change also closes the `?` shortcuts help.
     fn refresh_menu(&mut self) {
+        self.help = false;
         self.menu_closed = false;
         self.menu_at = 0;
         self.recompute_menu();
@@ -2902,6 +2906,9 @@ impl Ui {
             };
             return format!("{got} · enter/n older · N newer · esc close");
         }
+        if self.help {
+            return String::new();
+        }
         if let Some((text, until)) = &self.flash {
             if std::time::Instant::now() < *until {
                 return text.clone();
@@ -2988,6 +2995,47 @@ fn menu_lines(
         )));
     }
     out
+}
+
+/// The `?` shortcuts help lines (upstream `InputArea._help`): as many
+/// columns as fit (at most 3), filled down the columns so related keys
+/// stay together, paged when they do not fit the screen. Returns the
+/// lines for `page` clamped to the last page, and that page.
+fn help_text_lines(
+    width: usize,
+    total_rows: usize,
+    busy: bool,
+    page: usize,
+) -> (Vec<String>, usize) {
+    use crate::tui::SHORTCUTS;
+    let key_w = SHORTCUTS.iter().map(|(k, _)| ui::cwidth(k)).max().unwrap_or(0) + 1;
+    let what_w = SHORTCUTS.iter().map(|(_, w)| ui::cwidth(w)).max().unwrap_or(0) + 1;
+    let cols = (width.saturating_sub(1) / (2 + key_w + what_w)).clamp(1, 3);
+    let rows = SHORTCUTS.len().div_ceil(cols);
+    let mut lines: Vec<String> = Vec::new();
+    for r in 0..rows {
+        let mut line = String::new();
+        for c in 0..cols {
+            let i = c * rows + r;
+            if i < SHORTCUTS.len() {
+                let (key, what) = SHORTCUTS[i];
+                line.push_str("  ");
+                line.push_str(&ui::pad(key, key_w));
+                line.push_str(&ui::pad(what, what_w));
+            }
+        }
+        lines.push(line.trim_end().to_string());
+    }
+    let available = total_rows.saturating_sub(5 + if busy { 2 } else { 0 }).max(2);
+    let paged = lines.len() > available;
+    let count = if paged { available - 1 } else { available };
+    let pages = (lines.len().div_ceil(count)).max(1);
+    let page = page.min(pages - 1);
+    let mut shown: Vec<String> = lines[page * count..((page + 1) * count).min(lines.len())].to_vec();
+    if paged {
+        shown.push(format!(" {}/{pages} · ↑↓ more · esc close", page + 1));
+    }
+    (shown, page)
 }
 
 /// One log line's fragments as a ratatui line: a selection (`reverse`) is
@@ -3087,11 +3135,26 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
         Vec::new()
     };
     let menu_rows = menu_lines.len() as u16;
+    // The shortcuts help sits under the input (upstream layout), hidden
+    // while the menu is up; the footer row below it stays blank.
+    let help_lines: Vec<Line<'static>> =
+        if ui.help && ui.find.mode.is_none() && !ui.menu_visible() {
+            let (texts, page) =
+                help_text_lines(width, area.height as usize, ui.busy, ui.help_page);
+            ui.help_page = page;
+            texts.into_iter().map(Line::from).collect()
+        } else {
+            Vec::new()
+        };
+    let help_rows = help_lines.len() as u16;
     let mut constraints = vec![Constraint::Min(0)];
     if menu_rows > 0 {
         constraints.push(Constraint::Length(menu_rows));
     }
     constraints.push(Constraint::Length(input_rows));
+    if help_rows > 0 {
+        constraints.push(Constraint::Length(help_rows));
+    }
     constraints.push(Constraint::Length(1));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -3122,9 +3185,15 @@ fn draw(frame: &mut ratatui::Frame, ui: &mut Ui) {
     let cy = inner.y + row.min(inner.height.saturating_sub(1));
     let cx = inner.x + col.min(inner.width.saturating_sub(1));
     frame.set_cursor(cx, cy);
+    next += 1;
+    if help_rows > 0 {
+        let help_widget = Paragraph::new(Text::from(help_lines));
+        frame.render_widget(help_widget, chunks[next]);
+        next += 1;
+    }
 
     let footer = Paragraph::new(ui.footer_text()).style(Style::default());
-    frame.render_widget(footer, chunks[next + 1]);
+    frame.render_widget(footer, chunks[next]);
 }
 
 /// One crossterm key as the vi layer sees it; Alt-modified keys (Alt-P,
@@ -3218,6 +3287,51 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
             return;
         }
     }
+    // The `?` shortcuts help (upstream InputArea.help): `?` on an empty
+    // input toggles it (not in vi navigation, where `?` is prompt_toolkit's
+    // own key); while open, ↑↓/PgUp/PgDn page and Esc (or `?`) closes.
+    // Any text change closes it too, via refresh_menu (upstream
+    // `_text_changed`).
+    if ui.help {
+        match key.code {
+            KeyCode::Esc => {
+                ui.help = false;
+                return;
+            }
+            KeyCode::Up if !alt && !ctrl => {
+                ui.help_page = ui.help_page.saturating_sub(1);
+                return;
+            }
+            KeyCode::Down if !alt && !ctrl => {
+                ui.help_page += 1;
+                return;
+            }
+            KeyCode::PageUp => {
+                ui.help_page = ui.help_page.saturating_sub(1);
+                return;
+            }
+            KeyCode::PageDown => {
+                ui.help_page += 1;
+                return;
+            }
+            KeyCode::Char('?') if !ctrl && !alt && ui.input.text.is_empty() => {
+                ui.help = false;
+                ui.help_page = 0;
+                return;
+            }
+            _ => {}
+        }
+    } else if key.code == KeyCode::Char('?')
+        && !ctrl
+        && !alt
+        && ui.input.text.is_empty()
+        && ui.pending_rename.is_none()
+        && !(ui.vim && ui.vi.mode != ViMode::Insert)
+    {
+        ui.help = true;
+        ui.help_page = 0;
+        return;
+    }
     // The completion menu owns its keys while it is visible and the model is
     // not working (upstream InputArea bindings, filter `menu & typing`).
     if ui.menu_visible() {
@@ -3282,6 +3396,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                             != (before.0.as_str(), before.1)
                     {
                         ui.vi.push_undo(before);
+                        ui.help = false;
                     }
                     if !ui.busy {
                         ui.refresh_menu();
@@ -3289,6 +3404,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                     return;
                 }
                 ViOutcome::HistoryUp { count, to_start } => {
+                    ui.help = false;
                     ui.history_up_n(count, to_start);
                     if !ui.busy {
                         ui.refresh_menu();
@@ -3296,6 +3412,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                     return;
                 }
                 ViOutcome::HistoryDown { count, to_start } => {
+                    ui.help = false;
                     ui.history_down_n(count, to_start);
                     if !ui.busy {
                         ui.refresh_menu();
@@ -3303,6 +3420,7 @@ fn handle_key(ui: &mut Ui, key: KeyEvent) {
                     return;
                 }
                 ViOutcome::HistoryTo(idx) => {
+                    ui.help = false;
                     ui.history_to(idx);
                     if !ui.busy {
                         ui.refresh_menu();
@@ -3543,6 +3661,8 @@ pub fn run(mut agent: Agent, first: Option<String>, resumed: bool) -> Result<()>
             .and_then(Value::as_str)
             == Some("vim"),
         vi: ViState::new(),
+        help: false,
+        help_page: 0,
     };
     let has_items = ui.agent.as_ref().map(|a| !a.items.is_empty()).unwrap_or(false);
     ui.refresh_menu_sources();
@@ -3793,5 +3913,40 @@ mod tests {
         assert!(image_tokens("no images here").is_empty());
         assert_eq!(strip_image_tokens("a [Image #1] b [Image #22]c"), "a b c");
         assert_eq!(strip_image_tokens("[Image #3]"), "");
+    }
+
+    #[test]
+    fn help_lines_columns_and_paging() {
+        // wide + tall: 3 columns filled down, one page, no indicator
+        let (lines, page) = help_text_lines(100, 28, false, 0);
+        assert_eq!(page, 0);
+        assert_eq!(lines.len(), 6);
+        let first = &lines[0];
+        assert!(first.contains('/'), "{first}");
+        assert!(first.contains("commands"), "{first}");
+        assert!(first.contains("ctrl+r"), "{first}"); // column 2 starts at entry 6
+        assert!(first.contains("ctrl+v"), "{first}"); // column 3 starts at entry 12
+        assert!(lines.iter().all(|l| !l.contains("more · esc close")), "{lines:?}");
+        // narrow: 1 column, 18 rows, still one page at 28 rows
+        let (lines, _) = help_text_lines(30, 28, false, 0);
+        assert_eq!(lines.len(), 18);
+        assert!(lines[0].contains("commands"), "{:?}", lines[0]);
+        assert!(lines[17].contains("quit"), "{:?}", lines[17]);
+        // short screen: paged 4 + indicator, page clamped to the last
+        let (lines, page) = help_text_lines(100, 10, false, 0);
+        assert_eq!(page, 0);
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[4], " 1/2 · ↑↓ more · esc close");
+        let (lines, page) = help_text_lines(100, 10, false, 1);
+        assert_eq!(page, 1);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[2], " 2/2 · ↑↓ more · esc close");
+        let (_, page) = help_text_lines(100, 10, false, 99);
+        assert_eq!(page, 1);
+        // busy reserves two more rows (upstream)
+        let (lines, _) = help_text_lines(100, 12, true, 0);
+        assert_eq!(lines.last().unwrap(), " 1/2 · ↑↓ more · esc close");
+        let (lines, _) = help_text_lines(100, 12, false, 0);
+        assert_eq!(lines.len(), 6); // idle at 12 rows: available 7, unpaged
     }
 }

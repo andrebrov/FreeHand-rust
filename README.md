@@ -94,7 +94,8 @@ PgUp/PgDn and wheel scroll · Ctrl-O fold/unfold commands · Ctrl-L redraw ·
 Alt-P switch model · Ctrl-F search the conversation (enter/n older, N newer,
 esc close) · Ctrl-R search what you sent (↑ also browses it; history is
 kept per project across sessions) · Ctrl-G / Ctrl-X Ctrl-E edit the draft in
-`$VISUAL`/`$EDITOR` · Ctrl-V attaches a clipboard image · Alt+↑↓ jump between your messages ·
+`$VISUAL`/`$EDITOR` · Ctrl-V attaches a clipboard image · `?` on an empty input shows the shortcuts
+help (↑↓/PgUp/PgDn page it, Esc or typing closes) · Alt+↑↓ jump between your messages ·
 drag to select (release copies; double-click selects a word), `/mouse off`
 hands selection back to the terminal.
 
@@ -134,7 +135,7 @@ and `src/ui.rs` (renderer state machine). `src/agent.rs` is the agent loop;
 HTTP workbench; `src/acp_mcp.rs`, `src/control.rs`, `src/daemon.rs` cover
 ACP/MCP daemon plumbing.
 
-Tests: `cargo test` (321 unit tests plus binary integration suites). TUI
+Tests: `cargo test` (323 unit tests plus binary integration suites). TUI
 behavior changes are verified with PTY probes that drive the real binary in a
 pseudo-terminal against seeded sessions.
 
