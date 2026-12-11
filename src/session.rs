@@ -2025,6 +2025,20 @@ mod tests {
 
     #[test]
     fn new_config_has_provider_and_model() {
+        // Hermetic: point FREEHAND_HOME at an empty tempdir so load_settings() sees no user config.
+        let home = tempfile::tempdir().unwrap();
+        let prior = std::env::var_os("FREEHAND_HOME");
+        std::env::set_var("FREEHAND_HOME", home.path());
+        struct Guard(Option<std::ffi::OsString>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(v) => std::env::set_var("FREEHAND_HOME", v),
+                    None => std::env::remove_var("FREEHAND_HOME"),
+                }
+            }
+        }
+        let _guard = Guard(prior);
         let config = new_config(std::path::Path::new("/tmp/test-cwd"), false, None);
         assert_eq!(config.get("provider").and_then(Value::as_str), Some(provider::RESPONSES));
         assert_eq!(config.get("model").and_then(Value::as_str), Some(DEFAULT_MODEL));
