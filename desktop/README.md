@@ -1,10 +1,9 @@
 # Freehand desktop
 
-A window around `freehand web`. The Electron shell has no agent logic: released builds include the CLI, while a
-development checkout prefers its own `.venv` CLI, then an installed `freehand`. It asks for the background server
-(`freehand web --background`, which starts one when there
-is none) and shows its page. Sessions, settings and credentials are the ones the terminal uses (`~/.freehand`), so
-a session started in one can be continued in the other.
+A window around `freehand web`. The Electron shell has no agent logic: released builds include the Rust CLI, while a
+development checkout prefers an installed `freehand`, then the bundled Rust CLI. It asks for the background server
+(`freehand web --background`, which starts one when there is none) and shows its page. Sessions, settings and
+credentials are the ones the terminal uses (`~/.freehand`), so a session started in one can be continued in the other.
 
 The server outlives the app: quitting the app, or closing its window, leaves running turns running, and opening it
 again shows them where they are. It is found through `~/.freehand/web.json` (address and token, readable by your
@@ -14,7 +13,7 @@ next start when Freehand was updated, unless something is running in it.
 ```
 desktop app (Electron)  ──asks──▶  freehand web --background  ──▶  http://127.0.0.1:<port>/?token=…
         │                                   │
-        └──────── shows the page ◀──────────┘   src/freehand/web/ (the same page a browser gets)
+        └──────── shows the page ◀──────────┘   web/ (the same page a browser gets, embedded at compile time)
 ```
 
 The app starts in **No project** when no folder was selected before. Each new session then gets a persistent
@@ -47,10 +46,10 @@ rpm -q freehand-desktop                  # show the installed version
 sudo dnf remove freehand-desktop         # uninstall the app
 ```
 
-Launch **Freehand** from your desktop's application menu. The package includes the CLI; no separate Python or Node
-installation is needed. A newer downloaded RPM can be installed with the same `dnf install ./...rpm` command.
-These are standalone release assets, not a configured dnf repository. Uninstalling the package does not delete your
-sessions and credentials in `~/.freehand`.
+Launch **Freehand** from your desktop's application menu. The package includes the Rust CLI; no separate Python, uv,
+Node or `freehand` installation is needed. A newer downloaded RPM can be installed with the same
+`dnf install ./...rpm` command. These are standalone release assets, not a configured dnf repository. Uninstalling
+the package does not delete your sessions and credentials in `~/.freehand`.
 
 ## Run from source
 
@@ -63,10 +62,10 @@ npm start          # FREEHAND_BIN=/path/to/freehand npm start   uses a particula
 npm run smoke      # loads the page in a hidden window, prints one JSON line about it, quits
 ```
 
-`npm start` reads UI files from this checkout's `src/freehand/web/`, including when the background service is busy
+`npm start` reads UI files from this checkout's `web/`, including when the background service is busy
 and still running an older build. Reopen or reload the window after UI edits. Authentication and API requests still
 go to the shared service, so running turns and terminals keep working. Packaged apps use their bundled UI snapshot;
-Python/backend edits take effect when the service can restart after its running work finishes.
+Rust/backend edits take effect when the service can restart after its running work finishes.
 
 `FREEHAND_DESKTOP_SHOT=/path/to/window.png npm run smoke` also saves a picture of the window.
 
@@ -94,8 +93,8 @@ npm run dist       # dmg and zip on macOS, AppImage, deb and rpm on Linux, in de
 
 `build/icon.png` is the logo's square icon, edge to edge, for Linux and Windows. `build/icon-mac.png` is the same
 icon at 824 of 1024 pixels with a soft shadow, the margin every macOS icon has: without it the Dock's icon looks
-larger than its neighbours. Both are generated from `src/freehand/web/favicon.svg`;
-regenerate them from the repository root with `uv run --no-project desktop/scripts/render-icons.py`.
+larger than its neighbours. Both are generated from `web/favicon.svg`;
+regenerate them from the repository root with `python3 desktop/scripts/render-icons.py`.
 
 For signed distribution, supply your Developer ID and notarization credentials and run the explicit release
 workflow described below. Locally built installers default to the preview channel and manual macOS updates;
@@ -119,20 +118,21 @@ away from the local page.
 
 ## Self-contained workbench builds
 
-Release packages include a frozen Python CLI under `Resources/freehand/`; end users do not need Python, uv,
-Node or a separately installed `freehand`. `FREEHAND_BIN` still overrides it for development. Building from source
-requires uv, Node and the target OS/architecture:
+Release packages include three frozen Rust binaries under `Resources/freehand/` (`freehand`, `terminal_child`,
+`acp_mcp_worker`); end users do not need Python, uv, Node or a separately installed `freehand`. `FREEHAND_BIN`
+still overrides it for development. Building from source requires `cargo`, Node and the target OS/architecture:
 
 ```sh
 cd desktop
 npm ci
-npm run app                 # bundle CLI, then unpacked Electron app
-npm run dist                # bundle CLI, then installers
+npm run app                 # bundle Rust CLI (cargo build --release), then unpacked Electron app
+npm run dist                # bundle Rust CLI, then installers
 ```
 
-`bundle:cli` uses PyInstaller and collects only package code/resources, never a user's home or credentials.
-`npm run app` supplies development-only signing flags via `scripts/dev-app.js`. `npm run dist` does not use them:
-release installers keep hardened runtime and notarization enabled. Do not distribute a development build as a release.
+`bundle:cli` builds `freehand`, `terminal_child`, `acp_mcp_worker` via `cargo build --release` and copies only the
+three binaries, never a user's home or credentials. `npm run app` supplies development-only signing flags via
+`scripts/dev-app.js`. `npm run dist` does not use them: release installers keep hardened runtime and notarization
+enabled. Do not distribute a development build as a release.
 
 ### Release and update channels
 
@@ -177,7 +177,7 @@ startup; development windows do not check.
   cache is reused and verified after checking the feed again; the app never silently installs a cached update.
 - Running tasks or integrated terminals block installation. Draft saving and service shutdown must succeed first;
   errors leave the app open. An installer rejection after shutdown attempts to reconnect the local service, with
-  **Service Health & Recovery** available if that fails. Discovery failures are not reported as “up to date”.
+  **Service Health & Recovery** available if that fails. Discovery failures are not reported as "up to date".
 
 **Bootstrapping old previews:** 0.1.0/0.1.1 already shipped with the old updater. Install the first release containing
 this update-chain fix manually; changing the workflow cannot repair code in those installed copies. Developer ID
